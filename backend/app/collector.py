@@ -5,7 +5,7 @@ proof that current Douyin endpoints are reachable from a given network/account.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 import logging
 from typing import Any
@@ -33,6 +33,10 @@ class VideoCandidate:
     source_url: str
     media_url: str | None
     media_urls: tuple[str, ...] = ()
+    content_kind: str = "video"
+    image_urls: tuple[tuple[str, ...], ...] = ()
+    author_name: str = ""
+    source_metadata: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -81,8 +85,10 @@ def normalize_f2_page(payload: dict[str, Any], author_id: str, current_cursor: i
             author_platform_id=actual_id,
             title=str(raw.get("desc") or ""),
             published_at_unix=int(timestamp) if isinstance(timestamp, (int, float)) else None,
-            source_url=f"https://www.douyin.com/video/{raw['aweme_id']}",
+            source_url=f"https://www.douyin.com/{'note' if raw.get('aweme_type') == 68 else 'video'}/{raw['aweme_id']}",
             media_url=playable,
+            content_kind="image" if raw.get("aweme_type") == 68 else "video",
+            author_name=author["nickname"].strip()[:120] if isinstance(author.get("nickname"), str) else "",
         ))
     if payload.get("has_more") is None:
         return WorkPage(videos=videos, has_more=False, next_cursor=None, stop_reason="missing_pagination_info")

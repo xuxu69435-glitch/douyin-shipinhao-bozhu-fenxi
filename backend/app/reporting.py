@@ -13,7 +13,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .creator_patterns import DOMAINS, TOPICS, group_labels, profile_summary
 from .evidence import assert_analysis_integrity
+from .insights import MECHANISM_LABELS
 from .models import CreatorReport, TaskRecord, TaskVideoRecord, VideoAnalysis, VideoRecord
 from .pipeline import version_key
 
@@ -51,6 +53,8 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
     task = session.get(TaskRecord, task_id)
     if not task:
         raise ReportNotReady("任务不存在")
+    if task.source_kind == "review":
+        raise ReportNotReady("传播复盘只覆盖单条作品")
     linked = list(session.execute(select(VideoRecord, TaskVideoRecord).join(
         TaskVideoRecord, TaskVideoRecord.video_id == VideoRecord.id,
     ).where(TaskVideoRecord.task_id == task_id)).all())
@@ -60,6 +64,9 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
     creator_ids = {video.author_platform_id for video, _ in linked}
     if len(creator_ids) != 1:
         raise ReportNotReady("同一任务内出现不同作者ID，停止归纳")
+    if len({video.platform for video, _ in linked}) != 1 or any(
+            video.platform != task.platform for video, _ in linked):
+        raise ReportNotReady("同一任务内作品平台不一致，停止归纳")
     creator_id = next(iter(creator_ids))
     if task.source_kind == "profile" and task.platform_id and task.platform_id != creator_id:
         raise ReportNotReady("任务主页作者ID与作品实际作者不一致")
@@ -68,9 +75,10 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
     for video, assoc in linked:
         if assoc.status in {"failed", "no_speech", "cancelled"}:
             continue
-        row = session.scalar(select(VideoAnalysis).where(
-            VideoAnalysis.video_id == video.id
-        ).order_by(VideoAnalysis.created_at.desc(), VideoAnalysis.analysis_version.desc()))
+        query = select(VideoAnalysis).where(VideoAnalysis.video_id == video.id)
+        if assoc.result_version:
+            query = query.where(VideoAnalysis.analysis_version == assoc.result_version)
+        row = session.scalar(query.order_by(VideoAnalysis.created_at.desc(), VideoAnalysis.analysis_version.desc()))
         if row is None:
             continue
         assert_analysis_integrity(session, row)
@@ -85,7 +93,7 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
     evidence_versions = [f"{v.id}:{a.analysis_version}:{a.transcript_version}" for v, a in latest]
     evidence_version = version_key("evidence", *sorted(evidence_versions))
     task_stage_signature = json.dumps([(v.platform_video_id, assoc.status, assoc.error_code) for v, assoc in linked], ensure_ascii=False)
-    report_version = version_key("report", task_id, evidence_version, "report-m2-v1", str(task.max_videos), task.stop_reason or "", task_stage_signature)
+    report_version = version_key("report", task_id, evidence_version, "report-m2-v6-patterns", str(task.max_videos), task.stop_reason or "", task_stage_signature)
     cached = session.scalar(select(CreatorReport).where(
         CreatorReport.task_id == task_id, CreatorReport.report_version == report_version,
     ))
@@ -99,19 +107,52 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
     statements = []
     verified_creator_preferences = []
     uncertain_preferences = []
+    visual_observations = []
+    mechanism_counts = Counter()
+    mechanism_examples = defaultdict(list)
+    reviewed_count = 0
+    supported_topics = Counter()
+    areas, subjects, formats = (defaultdict(dict) for _ in range(3))
+    dates = sorted(v.published_at.date().isoformat() for v, _ in latest if v.published_at)
 
     for video, analysis in latest:
         result = analysis.result
+        if review := result.get("propagation"):
+            reviewed_count += 1
+            seen_stages = set()
+            for item in review["mechanisms"]:
+                stage = item["stage"]
+                if stage in seen_stages:
+                    continue
+                seen_stages.add(stage)
+                mechanism_counts[stage] += 1
+                if len(mechanism_examples[stage]) < 3:
+                    mechanism_examples[stage].append({**item, "title": video.title,
+                        "evidence": [evidence_with_video(ref, video, analysis.analysis_version) for ref in item["evidence"]]})
+        for observation in result.get("visual_observations", []):
+            visual_observations.append({"category": observation["category"], "text": observation["text"],
+                "evidence": [evidence_with_video(ref, video, analysis.analysis_version) for ref in observation["evidence"]]})
         refs = [evidence_with_video(ref, video, analysis.analysis_version)
                 for ref in result["summary_evidence"]]
         domain = canonical_label(result["primary_domain"], DOMAIN_ALIASES)
+        if fmt := canonical_label(result.get("content_format", ""), {}):
+            formats[fmt][video.id] = refs
         if domain:
+            areas[domain][video.id] = refs
             counts["domain"][domain] += 1
             supports["domain"][domain].extend(refs[:3])
+        topic_refs = defaultdict(dict)
+        for entry in result.get("topic_evidence", []):
+            label = canonical_label(entry["topic"], THEME_ALIASES)
+            for ref in entry["evidence"]:
+                topic_refs[label][ref["segment_id"]] = evidence_with_video(ref, video, analysis.analysis_version)
         for name in sorted({canonical_label(x, THEME_ALIASES) for x in result.get("secondary_topics", [])}):
             if name:
+                subjects[name][video.id] = list(topic_refs[name].values())
                 counts["theme"][name] += 1
-                supports["theme"][name].extend(refs[:3])
+                if topic_refs[name]:
+                    supports["theme"][name].extend(topic_refs[name].values())
+                    supported_topics[name] += 1
         per_video_entities = set()
         for entity in result.get("discussed_entities", []):
             name = canonical_label(entity["text"], {})
@@ -152,33 +193,44 @@ def build_creator_report(session: Session, task_id: str) -> CreatorReport:
                "message": assoc.error_message or ""}
               for video, assoc in linked if assoc.status in {"failed", "cancelled"}]
     no_speech = [video.platform_video_id for video, assoc in linked if assoc.status == "no_speech"]
+    patterns = dict(domains=group_labels(areas, DOMAINS, total),
+                    topics=group_labels(subjects, TOPICS, total),
+                    formats=group_labels(formats, {}, total))
     domains = percentage_rows("domain")
     themes = percentage_rows("theme")
+    for row in themes:
+        row["supported_works"] = supported_topics[row["name"]]
     result = {
-        "schema_version": "report-m2-v1", "provenance": provenance,
+        "schema_version": "report-m2-v1", "topic_policy": "per-topic-v1", "provenance": provenance,
         "task_id": task_id, "creator_platform_id": creator_id,
         "sample": {
             "requested_limit": task.max_videos,
             "collected_count": len(linked), "analyzed_count": total,
+            "multimodal_analyzed_count": sum(a.result.get("analysis_basis") == "multimodal" for _, a in latest),
+            "visual_analyzed_count": sum(a.result.get("analysis_basis") in {"visual_and_caption", "multimodal"} for _, a in latest),
+            "no_speech_visual_count": sum(a.result.get("visual_source_kind") == "frame" and not a.result.get("has_effective_speech", False) for _, a in latest),
+            "no_speech_total_count": len(no_speech) + sum(a.result.get("visual_source_kind") == "frame" and not a.result.get("has_effective_speech", False) for _, a in latest),
             "failed_count": len(failed), "no_speech_count": len(no_speech),
             "unanalysed_count": len(linked) - total - len(failed) - len(no_speech),
             "stop_reason": task.stop_reason, "failed_videos": failed,
             "no_speech_platform_ids": no_speech,
         },
+        "patterns": patterns,
+        "published_range": {"first": dates[0], "last": dates[-1], "dated": len(dates)} if dates else None,
         "main_directions": domains,
         "topic_tendencies": themes,
         "frequently_discussed_entities": percentage_rows("entity"),
         "key_claims_with_evidence": statements,
         "creator_preferences_verified": verified_creator_preferences,
         "preferences_not_attributed_to_creator": uncertain_preferences,
+        "visual_observations": visual_observations,
+        "propagation_coverage": reviewed_count,
+        "propagation_examples": [
+            {"stage": stage, "work_count": mechanism_counts[stage], "examples": mechanism_examples[stage]}
+            for stage in MECHANISM_LABELS
+        ] if reviewed_count else [],
         "business_claim": None,  # M2 cannot infer someone's business from general topic labels.
-        "summary": (
-            f"基于{total}条有效视频，主要内容方向："
-            + ("、".join(f"{x['name']}({x['percentage']}%)" for x in domains[:3]) if domains else "暂无明确分类")
-            + "。主要选题："
-            + ("、".join(f"{x['name']}({x['percentage']}%)" for x in themes[:4]) if themes else "暂无明确主题")
-            + "。此结果仅描述抽样视频内容，不代表对博主身份或个人喜好的认证。"
-        ),
+        "summary": profile_summary(**patterns, total=total),
         "evidence_versions": sorted(evidence_versions),
     }
     report = CreatorReport(task_id=task_id, report_version=report_version,
@@ -194,10 +246,32 @@ def export_report_markdown(result: dict[str, Any]) -> str:
         "# 博主公开内容分析报告", "",
         f"来源性质：{result['provenance']}（test_fixture仅用于测试，不代表真实模型结果）", "",
         f"作者平台ID：`{result['creator_platform_id']}`", "",
-        f"分析范围：要求最多{sample['requested_limit']}条；实际关联{sample['collected_count']}条；有效{sample['analyzed_count']}条；失败{sample['failed_count']}条；无有效语音{sample['no_speech_count']}条。", "",
+        f"分析范围：要求最多{sample['requested_limit']}条；实际关联{sample['collected_count']}条；有效{sample['analyzed_count']}条；失败{sample['failed_count']}条；无有效语音{sample.get('no_speech_total_count', sample['no_speech_count'])}条，其中{sample.get('no_speech_visual_count', 0)}条已用画面及文案分析。", "",
         f"停止原因：{sample['stop_reason'] or '未记录'}", "",
         "## 概览", "", result["summary"], "",
     ]
+    if q := result.get("quality"):
+        rate = f"{q['support_rate']:.1%}" if q["rated"] else "待核验"
+        out += [f"引用覆盖 {q['cited']}/{q['total']} · 人工充分支持率 {rate}（有效判断 {q['rated']} 条）",
+                f"充分 {q['supported']} · 部分 {q['partial']} · 不符 {q['unsupported']} · 人工修正 {q['corrected']} · 待核验 {q['unrated']}", ""]
+    if patterns := result.get("patterns"):
+        out += ["## 跨作品归纳", "", "每组按作品去重，选题可交叉。仅代表本批样本。", ""]
+        for key, title in (("domains","内容方向"), ("formats","形式"), ("topics","选题")):
+            for item in patterns[key]:
+                if item["count"] >= 2:
+                    out.append(f"- {title} · {item['name']} · {item['count']} 条（{'、'.join(item['labels'])}）")
+        out.append("")
+    if result.get("propagation_coverage"):
+        out += ["## 传播复盘", "",
+            f"{result['propagation_coverage']} / {sample['analyzed_count']} 条有效作品有传播复盘。以下是基于内容的假设与例证，未核实实际传播效果。", ""]
+        for group in result["propagation_examples"]:
+            out += [f"### {MECHANISM_LABELS[group['stage']]} · {group['work_count']} 条有线索", ""]
+            for item in group["examples"]:
+                out += [f"- **{item['title']}**：{item['moment']}", f"  - {item['explanation']}",
+                        f"  - 可能的观众反应：{item['audience_response']}", f"  - 如何验证：{item['verification']}"]
+                for ref in item["evidence"]:
+                    out.append(f"  - [原作品]({ref['source_url']}) · 材料{ref['segment_id']} · 版本`{ref['transcript_version']}`")
+            out.append("")
     for title, key in (("主要领域", "main_directions"), ("选题倾向", "topic_tendencies"),
                        ("高频讨论对象", "frequently_discussed_entities")):
         out += [f"## {title}", ""]
@@ -205,8 +279,22 @@ def export_report_markdown(result: dict[str, Any]) -> str:
             out += ["暂无可证实的统计结果。", ""]
         for item in result[key]:
             out += [f"- {item['name']}：{item['count']}条（{item['percentage']}%）"]
-            for ref in item["evidence"][:3]:
-                out += [f"  - 证据：[原作品]({ref['source_url']}) · {ref['start_ms']}–{ref['end_ms']}毫秒 · 字幕段{ref['segment_id']} · 转写版本`{ref['transcript_version']}`"]
+            if key == "topic_tendencies":
+                if "supported_works" not in item:
+                    out.append("  - 旧版摘要引用，未按选题核验。可重新生成报告。")
+                    continue
+                out.append(f"  - 有逐题引用的作品 {item['supported_works']}/{item['count']}，其余待核验。")
+            for ref in item["evidence"]:
+                out += [f"  - 证据：[原作品]({ref['source_url']}) · {ref.get('source_kind', 'asr')} · {str(ref['start_ms']) + '毫秒' if ref['start_ms'] is not None else '无时间戳'} · 材料{ref['segment_id']} · 证据版本`{ref['transcript_version']}`"]
+        out.append("")
+    visual_labels = {"camera_movement":"运镜", "editing":"剪辑", "composition":"构图", "on_screen_text":"画面文字", "visual_content":"画面内容"}
+    observations = result.get("visual_observations", [])
+    if observations:
+        out += ["## 画面与制作观察", "", "按实际作品列出；镜头运动不等于人物运动，未作上传者身份认证。", ""]
+        for item in observations:
+            out.append(f"- {visual_labels.get(item['category'], item['category'])}：{item['text']}")
+            for ref in item["evidence"]:
+                out.append(f"  - [原作品]({ref['source_url']}) · {str(ref['start_ms']) + '毫秒' if ref['start_ms'] is not None else '无时间戳'} · 材料{ref['segment_id']} · 版本`{ref['transcript_version']}`")
         out.append("")
     out += ["## 主体归属与偏好", ""]
     if result["creator_preferences_verified"]:

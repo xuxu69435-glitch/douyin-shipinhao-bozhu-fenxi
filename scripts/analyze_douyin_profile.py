@@ -45,7 +45,7 @@ async def run(args):
     cookie = load_cookie(args.config_dir, configuration.cookie_file)
     factory, engine = build_session_factory(args.data_dir)
     worker = SingleWorker(factory, LiveTaskProcessor(
-        factory, args.data_dir, BrowserCollector(cookie),
+        factory, args.data_dir, BrowserCollector(cookie, background=configuration.browser_background),
         FasterWhisperTranscriber(configuration.whisper_model),
         make_generator(configuration, args.config_dir),
     ))

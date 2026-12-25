@@ -164,6 +164,11 @@ class ChatGPTPlanBridge:
 def make_generator(configuration, data_dir):
     from .insights import OpenAICompatibleInsightGenerator
     from .worker import PrerequisiteMissing
+    if configuration.model_provider == "codex":
+        from .codex import CodexInsightGenerator
+        if not configuration.CODEX_MODEL:
+            raise PrerequisiteMissing("CHATGPT_NOT_CONFIGURED", "请使用设备码登录 ChatGPT，并选择账户可用模型")
+        return CodexInsightGenerator(data_dir, configuration.CODEX_MODEL, configuration.CODEX_REASONING_EFFORT)
     if configuration.model_provider == "chatgpt":
         if not configuration.CHATGPT_MODEL:
             raise PrerequisiteMissing("CHATGPT_NOT_CONFIGURED", "请使用 ChatGPT 登录，并选择账户可用的模型")
@@ -174,11 +179,19 @@ def make_generator(configuration, data_dir):
     return OpenAICompatibleInsightGenerator(configuration.OPENAI_BASE_URL, key, configuration.OPENAI_MODEL)
 
 
-from .insights import OpenAICompatibleInsightGenerator, InsightDraft, EvidenceIntegrityError, SYSTEM_PROMPT
+def make_review_generator(configuration, data_dir):
+    generator = make_generator(configuration, data_dir)
+    generator.require_propagation = True
+    generator.require_grounding = True
+    return generator
+
+
+from .insights import OpenAICompatibleInsightGenerator, SYSTEM_PROMPT, validate_model_insight, output_correction
 
 
 class ChatGPTPlanInsightGenerator(OpenAICompatibleInsightGenerator):
     """Reuse chunking/evidence harness while delegating OAuth and Responses to DevKit."""
+    supports_visual = False
 
     def __init__(self, data_dir, model):
         self.bridge = ChatGPTPlanBridge(data_dir)
@@ -186,23 +199,26 @@ class ChatGPTPlanInsightGenerator(OpenAICompatibleInsightGenerator):
         self.cache_identity = "chatgpt-plan-responses-v1|" + model
         self.last_run = {}
 
-    async def _request(self, client, content, allowed_ids):
-        # This route does not support max_output_tokens. Do not claim a server token cap.
-        self.last_run.update({"max_output_tokens": None, "max_output_characters": 32_768,
-                              "provider": "chatgpt_plan", "usage_reported": False})
-        if self.last_run["requests"] >= self.MAX_REQUESTS:
-            raise ValueError("已达到单视频模型请求上限")
-        self.last_run["requests"] += 1
+    async def _send(self, instructions, content):
+        self.last_run["provider"] = "chatgpt_plan"
         try:
-            result = await asyncio.to_thread(self.bridge.call, "generate", {
-                "model": self.model, "content": content, "instructions": SYSTEM_PROMPT}, 95)
+            return await asyncio.to_thread(self.bridge.call, "generate", {
+                "model": self.model, "content": content, "instructions": instructions}, 95)
         except asyncio.CancelledError:
             self.bridge.cancel()
             raise
-        draft = InsightDraft.model_validate(json.loads(result["text"]))
-        referenced = set(draft.summary_segment_ids)
-        for statement in draft.key_claims + draft.explicitly_stated_preferences + draft.discussed_entities:
-            referenced.update(statement.segment_ids)
-        if not referenced <= allowed_ids:
-            raise EvidenceIntegrityError("模型引用了当前材料中不存在的字幕段")
-        return draft.model_dump()
+
+    async def _request(self, client, content, allowed_ids):
+        self.last_run.update(max_output_tokens=None, max_output_characters=32_768)
+        instructions = self.instructions(content)
+        for attempt in range(2):
+            self._begin_request()
+            result = await self._send(instructions, content)
+            self._usage(result.get("usage"), "input_tokens", "output_tokens")
+            try:
+                return self.validate_response(result["text"], allowed_ids)
+            except (ValueError, KeyError, TypeError) as exc:
+                if attempt:
+                    raise
+                self.last_run["validation_retries"] += 1
+                instructions = self.instructions(content) + "\n" + output_correction(exc)

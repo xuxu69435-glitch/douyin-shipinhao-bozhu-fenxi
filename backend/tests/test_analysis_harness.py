@@ -59,6 +59,23 @@ def test_auth_failure_is_not_retried(monkeypatch):
     assert len(calls) == 1
 
 
+def test_api_repairs_invalid_lengths_with_original_material(monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(json.loads(request.content))
+        result = draft()
+        result['summary_segment_ids'] = list(range(23)) if len(calls) == 1 else [0, 22]
+        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(result)}}]})
+    install_transport(monkeypatch, handler)
+    generator = OpenAICompatibleInsightGenerator('https://example.org/v1', 'fixture-key', 'fixture-model')
+    segments = [SimpleNamespace(segment_id=i, start_ms=0, end_ms=1000, text='测试') for i in range(24)]
+    result = asyncio.run(generator.generate(segments))
+    assert result['summary_segment_ids'] == [0, 22]
+    assert calls[0]['messages'][1] == calls[1]['messages'][1]
+    assert 'summary_segment_ids:too_long' in calls[1]['messages'][0]['content']
+    assert generator.last_run['validation_retries'] == 1
+
+
 def test_long_transcript_chunks_then_synthesizes_with_fixed_budget(monkeypatch):
     bodies = []
     def handler(request):

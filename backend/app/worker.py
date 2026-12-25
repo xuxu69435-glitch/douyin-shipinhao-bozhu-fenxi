@@ -100,7 +100,7 @@ class SingleWorker:
                     if task is None or task.status != "queued":
                         continue
                     task.status = "running"
-                    task.phase = "collector"
+                    task.phase = "reading_materials" if task.source_kind == "review" else "collector"
                     task.error_code = None
                     task.error_message = None
                 await self.processor(task_id, WorkerControl(self.factory, task_id))

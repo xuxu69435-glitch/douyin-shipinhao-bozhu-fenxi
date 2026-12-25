@@ -103,3 +103,29 @@ def test_insufficient_domain_evidence_is_explicitly_uncategorized():
     draft["primary_domain"] = None
     with pytest.raises(ValueError):
         InsightDraft.model_validate(draft)
+
+
+def test_plan_repairs_long_video_citation_limits_once_without_truncating(tmp_path, monkeypatch):
+    generator = make_generator(RuntimeSettings(model_provider="chatgpt", CHATGPT_MODEL="fixture"), tmp_path)
+    segments = [SimpleNamespace(segment_id=i, start_ms=i*1000, end_ms=(i+1)*1000, text="测试") for i in range(24)]
+    invalid = {"summary": "原始模型摘要", "summary_segment_ids": list(range(23)), "primary_domain": "娱乐",
+               "secondary_topics": [], "content_format": "动画", "key_claims": [{"text": "观点",
+               "speaker_role": "narrator", "attribution_basis": "旁白", "segment_ids": list(range(15))}],
+               "explicitly_stated_preferences": [], "discussed_entities": []}
+    corrected = {**invalid, "summary": "重新选择证据后的摘要", "summary_segment_ids": [0, 4, 12], "key_claims": []}
+    calls = []
+    def generate(op, args, timeout):
+        calls.append(args)
+        return {"text": json.dumps(invalid if len(calls) == 1 else corrected)}
+    monkeypatch.setattr(generator.bridge, "call", generate)
+    assert asyncio.run(generator.generate(segments)) == {**corrected, "visual_observations": [], "propagation": None}
+    assert generator.last_run["requests"] == 2 and generator.last_run["validation_retries"] == 1
+    assert calls[0]["content"] == calls[1]["content"]
+    assert "summary_segment_ids:too_long" in calls[1]["instructions"]
+    assert "key_claims.0.segment_ids:too_long" in calls[1]["instructions"]
+    assert "原始模型摘要" not in calls[1]["instructions"]
+    calls.clear()
+    monkeypatch.setattr(generator.bridge, "call", lambda *args: (calls.append(1) or {"text": json.dumps(invalid)}))
+    with pytest.raises(ValueError):
+        asyncio.run(generator.generate(segments))
+    assert len(calls) == 2

@@ -3,8 +3,7 @@
 import shutil
 from pathlib import Path
 
-from .insights import OpenAICompatibleInsightGenerator
-from .models import TaskRecord, TaskVideoRecord
+from .models import TaskRecord, TaskVideoRecord, LocalBrief
 from .pipeline import analyze_media, sha256_file
 from .transcription import FasterWhisperTranscriber
 from .worker import PrerequisiteMissing
@@ -31,22 +30,30 @@ def import_local_video(path: Path, data_dir: Path):
 
 
 async def run_local_task(task_id, control, factory, data_dir, configuration):
-    from .chatgpt_plan import make_generator
-    generator = make_generator(configuration, data_dir)
+    from .chatgpt_plan import make_review_generator
+    generator = make_review_generator(configuration, data_dir)
     await control.checkpoint()
     with factory.begin() as session:
         task = session.get(TaskRecord, task_id)
         task.phase = "local_video_analysis"
         path = Path(task.input_text)
         title = task.source_url
+        brief = session.get(LocalBrief, task_id)
+        if brief and not generator.supports_visual:
+            raise PrerequisiteMissing("REVIEW_VISUAL_MODEL_REQUIRED", "附带发布文案需要支持画面的模型，请切换后恢复")
         fingerprint = task.platform_id
+    def progress(phase):
+        with factory.begin() as session:
+            session.get(TaskRecord, task_id).phase = phase
+
     result = await analyze_media(
         file_path=path, factory=factory, scratch_dir=data_dir / "scratch",
         platform="local", platform_video_id=fingerprint,
-        author_platform_id="local-file-no-platform-author", title=title,
+        author_platform_id="local-file-no-platform-author", title=title, local_caption=brief.caption if brief else "",
         source_url=f"local://sha256/{fingerprint}",
         transcriber=FasterWhisperTranscriber(configuration.whisper_model),
-        generator=generator,
+        generator=generator, progress=progress, fresh_id=task_id if task.force_reanalyze else "",
+        checkpoint=control.checkpoint,
     )
     await control.checkpoint()
     with factory.begin() as session:
@@ -55,7 +62,8 @@ async def run_local_task(task_id, control, factory, data_dir, configuration):
         if link is None:
             link = TaskVideoRecord(task_id=task_id, video_id=result.video_id)
             session.add(link)
-        link.phase = "finished"
+        link.phase = "cached" if result.reused_analysis else "finished"
+        link.result_version = result.analysis_version
         link.status = "completed" if result.status == "analyzed" else "no_speech"
         task.success_count = int(result.status == "analyzed")
         task.no_speech_count = int(result.status == "no_speech")

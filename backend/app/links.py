@@ -22,6 +22,7 @@ class ParsedLink(BaseModel):
     kind: Literal["video", "profile", "short"]
     url: str = Field(max_length=2048)
     platform_id: str | None = None
+    platform: Literal["douyin", "wxchannels"] = "douyin"
 
 
 def parse_douyin_input(text: str) -> ParsedLink:
@@ -45,7 +46,8 @@ def parse_douyin_input(text: str) -> ParsedLink:
         video = VIDEO_PATTERN.match(url.path)
         profile = PROFILE_PATTERN.match(url.path)
         if video:
-            return ParsedLink(kind="video", url=f"https://www.douyin.com/video/{video.group(1)}", platform_id=video.group(1))
+            path_kind = "note" if "/note/" in url.path else "video"
+            return ParsedLink(kind="video", url=f"https://www.douyin.com/{path_kind}/{video.group(1)}", platform_id=video.group(1))
         if profile:
             return ParsedLink(kind="profile", url=f"https://www.douyin.com/user/{profile.group(1)}", platform_id=profile.group(1))
         if host == "v.douyin.com" and re.fullmatch(r"/[A-Za-z0-9_-]{3,40}/?", url.path):

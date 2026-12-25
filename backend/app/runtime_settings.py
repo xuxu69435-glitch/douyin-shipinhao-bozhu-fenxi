@@ -11,17 +11,33 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 
+class ApiAddressChanged(ValueError):
+    """The stored API key cannot be transferred to a different provider."""
+
+
 class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
     OPENAI_BASE_URL: str = Field(default="", max_length=2048)
     OPENAI_MODEL: str = Field(default="", max_length=200)
     OPENAI_API_KEY: SecretStr | None = None
-    model_provider: Literal["api", "chatgpt"] = "api"
+    model_provider: Literal["api", "chatgpt", "codex"] = "api"
     CHATGPT_MODEL: str = Field(default="", max_length=200)
+    CODEX_MODEL: str = Field(default="", max_length=200)
+    CODEX_REASONING_EFFORT: Literal["provider_default", "minimal", "low", "medium", "high", "xhigh"] = "provider_default"
     enable_live: bool = False
     collector_provider: Literal["f2", "browser"] = "f2"
+    browser_background: bool = True
+    enable_wxchannels: bool = False
+    wxchannels_provider: Literal["yuanbao", "service"] = "service"
+    wxchannels_api_url: str = Field(default="http://127.0.0.1:2022", max_length=200)
     cookie_file: str = Field(default="", max_length=2048)
     whisper_model: str = Field(default="small", min_length=1, max_length=2048)
+
+    @field_validator("wxchannels_api_url")
+    @classmethod
+    def validate_channels_url(cls, value: str):
+        from .wxchannels_collector import validate_service_url
+        return validate_service_url(value)
 
     @field_validator("OPENAI_BASE_URL")
     @classmethod
@@ -38,7 +54,7 @@ class RuntimeSettings(BaseModel):
             raise ValueError("请填写基础地址（通常以 /v1 结尾），不要包含 /chat/completions")
         return value
 
-    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "cookie_file", "whisper_model")
+    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "CODEX_MODEL", "cookie_file", "whisper_model")
     @classmethod
     def strip_value(cls, value: str, info):
         value = value.strip()
@@ -116,10 +132,13 @@ def save_runtime_settings(data_dir: Path, settings: RuntimeSettings, *, preserve
     path = data_dir / "model-settings.json"
     if preserve_key and path.exists():
         saved = json.loads(path.read_text(encoding="utf8"))
+        present = saved.get("api_key_present", bool(saved.get("protected_api_key") or saved.get("OPENAI_API_KEY")))
+        if present and settings.OPENAI_BASE_URL != saved.get("OPENAI_BASE_URL", "").strip().rstrip("/"):
+            raise ApiAddressChanged
         for field in ("protected_api_key", "OPENAI_API_KEY"):
             if field in saved:
                 values[field] = saved[field]
-        values["api_key_present"] = saved.get("api_key_present", bool(saved.get("protected_api_key") or saved.get("OPENAI_API_KEY")))
+        values["api_key_present"] = present
     elif os.name == "nt":
         values["protected_api_key"] = base64.b64encode(_crypt_key(key.encode("utf8"))).decode("ascii")
     else:

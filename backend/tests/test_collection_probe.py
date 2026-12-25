@@ -6,7 +6,7 @@ from app.collection_probe import probe, run_isolated_probe
 from app.collector import AuthorWorks, VideoCandidate
 
 
-VIDEO = "https://www.douyin.com/video/7699679130752748809"
+VIDEO = "https://www.douyin.com/video/7100000000000000004"
 PROFILE = "https://www.douyin.com/user/MS4wLjABAAAAfixture"
 
 
@@ -22,7 +22,7 @@ def test_access_denial_keeps_short_resolution_without_claiming_author(tmp_path, 
             error = RuntimeError("fixture-sensitive-cookie-and-url")
             error.status_code = 403
             raise error
-    result = asyncio.run(probe("分享 https://v.douyin.com/NE2hkgBNwHM/", True, "", tmp_path,
+    result = asyncio.run(probe("分享 https://v.douyin.com/Demo0009xxx/", True, "", tmp_path,
                                collector=Denied(), cookie="sessionid=fixture-private-cookie"))
     assert result["resolved_url"] == VIDEO
     assert result["steps"][0]["status"] == "passed"
@@ -57,7 +57,7 @@ def test_gateway_reason_is_classified_without_exposing_response(tmp_path):
 
 def test_real_media_validation_is_required_and_report_excludes_signed_url(tmp_path, monkeypatch):
     from app import collection_probe
-    sample = VideoCandidate("7699679130752748809", "creator", "fixture", None, VIDEO,
+    sample = VideoCandidate("7100000000000000004", "creator", "fixture", None, VIDEO,
                             "https://example.douyinvod.com/fixture?secret-signature")
     class Collector:
         async def video_detail(self, url):
@@ -88,3 +88,20 @@ def test_isolated_process_really_exits_on_deadline_and_retains_result(tmp_path):
     # No network is required: an already exhausted deadline terminates before collection.
     timed_out = run_isolated_probe(VIDEO, False, "", tmp_path, timeout=0)
     assert timed_out["error_code"] == "PROBE_TIMEOUT" and not timed_out["complete"]
+
+
+def test_seven_image_posts_end_normally_without_claiming_page_two(tmp_path, monkeypatch):
+    from app import collection_probe
+    sample = VideoCandidate("7100000000000000004", "creator", "caption", None, VIDEO, None,
+        content_kind="image", image_urls=(("https://p3-pc-sign.douyinpic.com/fixture.jpg",),))
+    class Collector:
+        async def profile_id(self, url): return "creator"
+        async def author_works(self, author, limit): return AuthorWorks("creator", [sample] * 7, 1, "end_of_list")
+    async def download(url, destination):
+        assert url.endswith("fixture.jpg")
+        return {"sha256": "fixture", "streams": ["video"], "size_bytes": 42}
+    monkeypatch.setattr(collection_probe, "download_verified_media", download)
+    result = asyncio.run(probe(PROFILE, True, "", tmp_path, collector=Collector()))
+    assert result["complete"] and result["material_type"] == "image"
+    assert result["works"]["image_posts"] == 7
+    assert next(row for row in result["steps"] if row["name"] == "page2")["status"] == "skipped"

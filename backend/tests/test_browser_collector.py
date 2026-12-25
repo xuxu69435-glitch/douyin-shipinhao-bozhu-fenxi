@@ -2,6 +2,7 @@ import pytest
 
 from app.browser_collector import BrowserCollector, browser_candidate
 from app.collector import CollectorError
+from app.worker import PrerequisiteMissing
 
 
 def raw(identity, author='MS4wfixture'):
@@ -11,11 +12,17 @@ def raw(identity, author='MS4wfixture'):
 
 
 def test_browser_media_uses_actual_permitted_cdn():
-    candidate = browser_candidate(raw(7699679130752748809))
+    item = raw(7100000000000000004)
+    item['author']['nickname'] = ' 合成博主 🐧 '
+    candidate = browser_candidate(item)
     assert candidate.media_url == 'https://v3.douyinvod.com/fixture.mp4'
     assert candidate.author_platform_id == 'MS4wfixture'
+    assert candidate.author_name == '合成博主 🐧'
+    assert browser_candidate(raw(7100000000000000004)).author_name == ''
+    item['author']['nickname'] = {'untrusted': 'not a name'}
+    assert browser_candidate(item).author_name == ''
     with pytest.raises(CollectorError):
-        browser_candidate({'aweme_id': '7699679130752748809'})
+        browser_candidate({'aweme_id': '7100000000000000004'})
 
 
 @pytest.mark.asyncio
@@ -35,7 +42,7 @@ async def test_observed_pages_deduplicate_and_respect_limit(monkeypatch):
 @pytest.mark.asyncio
 async def test_browser_other_author_is_not_attributed(monkeypatch):
     async def request(*args):
-        return {'pages':[{'aweme_list':[raw(7699679130752748809, 'MS4wother')]}]}
+        return {'pages':[{'aweme_list':[raw(7100000000000000004, 'MS4wother')]}]}
     monkeypatch.setattr(BrowserCollector, '_request', request)
     with pytest.raises(CollectorError, match='其他作者'):
         await BrowserCollector().author_works('MS4wfixture', 10)
@@ -44,10 +51,10 @@ async def test_browser_other_author_is_not_attributed(monkeypatch):
 @pytest.mark.asyncio
 async def test_browser_video_identity_must_match_input(monkeypatch):
     async def request(*args):
-        return {'detail':raw(7699679130752748810)}
+        return {'detail':raw(7100000000000000005)}
     monkeypatch.setattr(BrowserCollector, '_request', request)
     with pytest.raises(CollectorError, match='ID'):
-        await BrowserCollector().video_detail('https://www.douyin.com/video/7699679130752748809')
+        await BrowserCollector().video_detail('https://www.douyin.com/video/7100000000000000004')
 
 
 @pytest.mark.asyncio
@@ -66,9 +73,36 @@ async def test_interrupted_bridge_terminates_its_own_process(tmp_path, monkeypat
         children.append(child)
         return child
     monkeypatch.setattr(subprocess, 'Popen', start)
-    task = asyncio.create_task(BrowserCollector()._request('https://www.douyin.com/video/7699679130752748809', 10))
+    task = asyncio.create_task(BrowserCollector()._request('https://www.douyin.com/video/7100000000000000004', 10))
     await asyncio.sleep(.2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert children and children[0].poll() is not None
+
+
+@pytest.mark.asyncio
+async def test_background_collection_requires_login_before_launch(monkeypatch):
+    from app import browser_collector
+    def forbidden(*args, **kwargs):
+        raise AssertionError('A browser must not open without prepared login')
+    monkeypatch.setattr(browser_collector.subprocess, 'Popen', forbidden)
+    with pytest.raises(PrerequisiteMissing) as error:
+        await BrowserCollector(background=True)._request('https://www.douyin.com/video/7100000000000000004', 10)
+    assert error.value.code == 'DOUYIN_LOGIN_REQUIRED'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason,expected', [('browser_login_or_verification_required','DOUYIN_RELOGIN_REQUIRED'),
+                                          ('browser_content_unavailable','DOUYIN_CONTENT_UNAVAILABLE')])
+async def test_background_verification_failure_is_recoverable(monkeypatch, reason, expected):
+    from app import browser_collector
+    class Process:
+        def poll(self): return 0
+        def communicate(self, *args, **kwargs):
+            import json
+            return (json.dumps({'ok':False,'error':reason})+'\n').encode(), b''
+    monkeypatch.setattr(browser_collector.subprocess, 'Popen', lambda *args, **kwargs: Process())
+    with pytest.raises(PrerequisiteMissing) as error:
+        await BrowserCollector('sessionid=fixture', background=True)._request('https://www.douyin.com/video/7100000000000000004', 10)
+    assert error.value.code == expected
