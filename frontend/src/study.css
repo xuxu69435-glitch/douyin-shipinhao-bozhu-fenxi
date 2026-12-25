@@ -1,0 +1,31 @@
+.study{max-width:1090px;margin:0 auto;display:grid;gap:16px;font-variant-numeric:tabular-nums}
+.study-block,.track-info{padding:19px 23px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);min-width:0}
+.study-tools,.track-key{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.study h2,.study h3{margin:0 auto 0 0}
+.study h2{font:600 24px/1.4 var(--serif)}
+.study h3{font-size:16px}
+.study p,.track-info p,.track-list{font-size:13px;line-height:1.7;color:var(--muted);margin:10px 0;overflow-wrap:anywhere}
+.study textarea,.study progress{width:100%;accent-color:var(--accent)}
+.study textarea{padding:13px;font:14px/1.65 var(--mono);resize:vertical}
+.study-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:17px 0}
+.study-metrics div{display:grid;gap:5px;padding:14px;background:var(--soft);border-radius:6px;font-size:13px}
+.study-metrics div:last-child{background:var(--tint);color:var(--accent)}
+.study-metrics strong{font:600 26px/1.25 var(--mono)}
+.study-metrics small{font-size:12px;color:var(--muted)}
+.study table{width:100%;border-collapse:collapse;font-size:13px}
+.study th,.study td{padding:8px;border-bottom:1px solid var(--line);text-align:right}
+.study th{color:var(--muted)}
+.study :is(th,td):first-child{text-align:left}
+.study-row{border-top:1px solid var(--line);padding:12px 0}
+.study-row>summary{display:grid;grid-template-columns:92px minmax(0,1fr) repeat(3,55px);align-items:center;gap:12px;cursor:pointer;font-size:13px}
+.study-row>summary::marker{content:""}
+.study-row>summary:hover,.study-row[open]>summary{color:var(--accent)}
+.study-row>summary b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:500}
+.study-hit{color:#26604a;font-weight:600}
+.track-info{margin:12px 0;padding:12px 16px;font-size:13px}
+.track-info summary{cursor:pointer;font-weight:600}
+.track-band{display:flex;overflow:hidden;border-radius:4px;margin:14px 0 7px;height:16px}
+.track-key{font-size:12px;gap:15px}
+.track-key i{display:inline-block;height:9px;width:9px;border-radius:2px;margin-right:4px}
+.track-list{max-height:180px;overflow:auto}
+@media(max-width:900px){.study-metrics{grid-template-columns:repeat(2,1fr)}.study-block{padding:14px}.study-row>summary{gap:4px}.study-tools{gap:7px}}
