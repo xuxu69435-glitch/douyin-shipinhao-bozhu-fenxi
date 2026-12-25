@@ -87,6 +87,44 @@ def test_model_test_validates_contract_without_saving_video(client, auth, monkey
     assert client.get('/api/videos', headers=auth).json() == []
 
 
+def test_model_discovery_uses_unsaved_settings_and_preserves_saved_configuration(client, auth, monkeypatch, tmp_path):
+    import httpx
+    configuration = {'OPENAI_BASE_URL': 'https://example.org/v1', 'OPENAI_MODEL': 'fixture-saved',
+                     'OPENAI_API_KEY': 'fixture-saved-key'}
+    client.post('/api/settings', headers=auth, json=configuration)
+    path = tmp_path / 'model-settings.json'
+    original = path.read_bytes()
+    original_client = httpx.AsyncClient
+    requests = []
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={'data': [{'id': 'fixture-b'}, {'id': 'fixture-a'}, {'id': 'fixture-b'}, {}]})
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original_client(transport=httpx.MockTransport(handle), **kwargs))
+    assert client.post('/api/settings/models', json={}).status_code == 401
+    result = client.post('/api/settings/models', headers=auth, json={'OPENAI_BASE_URL': 'https://example.org/v1'})
+    assert [item['slug'] for item in result.json()] == ['fixture-a', 'fixture-b']
+    assert requests[0].headers['Authorization'] == 'Bearer fixture-saved-key'
+    assert 'fixture-saved-key' not in result.text
+    result = client.post('/api/settings/models', headers=auth, json={
+        'OPENAI_BASE_URL': 'https://example.org/other', 'OPENAI_API_KEY': 'fixture-unsaved-key'})
+    assert result.status_code == 200 and str(requests[-1].url) == 'https://example.org/other/models'
+    assert requests[-1].headers['Authorization'] == 'Bearer fixture-unsaved-key'
+    assert path.read_bytes() == original
+    assert client.post('/api/settings/models', headers=auth, json={
+        'OPENAI_BASE_URL': 'https://example.org/v1', 'OPENAI_API_KEY': ''}).status_code == 422
+
+
+def test_discovery_failure_never_echoes_provider_payload(client, auth, monkeypatch):
+    import httpx
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(401, json={'error': 'fixture-sensitive'})), **kwargs))
+    result = client.post('/api/settings/models', headers=auth, json={
+        'OPENAI_BASE_URL': 'https://example.org/v1', 'OPENAI_API_KEY': 'fixture-key'})
+    assert result.status_code == 502 and 'HTTP 401' in result.text
+    assert 'fixture-sensitive' not in result.text and 'fixture-key' not in result.text
+
+
 def test_collected_publish_time_is_persisted(tmp_path):
     from app.database import build_session_factory
     factory, engine = build_session_factory(tmp_path)
@@ -96,8 +134,8 @@ def test_collected_publish_time_is_persisted(tmp_path):
             session.add(task)
             session.flush()
             task_id = task.id
-        candidate = VideoCandidate('7444000000000012345', 'creator-test', 'test', 1700000000,
-                                   'https://www.douyin.com/video/7444000000000012345', None)
+        candidate = VideoCandidate('7100000000000000002', 'creator-test', 'test', 1700000000,
+                                   'https://www.douyin.com/video/7100000000000000002', None)
         processor = LiveTaskProcessor(factory, tmp_path, None, None, None, provenance='test_fixture')
         video_id, _ = processor.associate(task_id, candidate)
         with factory() as session:

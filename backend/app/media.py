@@ -41,8 +41,8 @@ def probe_media(path: Path) -> dict:
     return data
 
 
-def extract_audio(video: Path, audio: Path) -> Path | None:
-    data = probe_media(video)
+def extract_audio(video: Path, audio: Path, data=None) -> Path | None:
+    data = data or probe_media(video)
     if not any(stream.get("codec_type") == "audio" for stream in data.get("streams", [])):
         return None
     if shutil.which(media_executable("ffmpeg")) is None:
@@ -67,8 +67,13 @@ def extract_audio(video: Path, audio: Path) -> Path | None:
 # localhost/private infrastructure or an unrecognized host is never followed.
 ALLOWED_MEDIA_DOMAINS = (
     "douyin.com", "douyinvod.com", "bytecdn.cn", "byteimg.com",
-    "bytedance.com", "snssdk.com", "amemv.com",
+    "bytedance.com", "snssdk.com", "amemv.com", "douyinpic.com",
 )
+
+
+# These exact HTTPS hosts were supplied for the same work in Douyin's
+# playback list and CDN redirect. Do not trust the shared parent domain.
+DOUYIN_PLAYBACK_HOSTS = frozenset({"v5-hl-mly-ov.zjcdn.com", "v5-dy-ov-experiment.zjcdn.com"})
 
 
 def media_url_allowed(url: str) -> bool:
@@ -76,9 +81,9 @@ def media_url_allowed(url: str) -> bool:
     try:
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower()
-        return (parsed.scheme == "https" and not parsed.username and not parsed.password
+        return (parsed.scheme == "https" and parsed.username is None and parsed.password is None
                 and parsed.port in (None, 443) and
-                any(host == d or host.endswith("." + d) for d in ALLOWED_MEDIA_DOMAINS))
+                (host in DOUYIN_PLAYBACK_HOSTS or any(host == d or host.endswith("." + d) for d in ALLOWED_MEDIA_DOMAINS)))
     except ValueError:
         return False
 

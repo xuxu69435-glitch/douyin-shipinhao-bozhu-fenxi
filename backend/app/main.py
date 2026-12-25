@@ -1,6 +1,7 @@
 """Loopback-only FastAPI application; all APIs require per-process token."""
 
 from contextlib import asynccontextmanager
+import asyncio
 from pathlib import Path
 import secrets
 import hashlib
@@ -15,14 +16,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .database import build_session_factory
-from .links import InvalidDouyinLink, parse_douyin_input
-from .models import TaskRecord, TaskVideoRecord, VideoRecord, VideoAnalysis, TranscriptSegment, CreatorReport  # registers tables
+from .platform_links import parse_platform_input
+from .subtitle_track import TIMED
+from .models import CreatorProfile, TaskRecord, TaskVideoRecord, VideoRecord, VideoAnalysis, TranscriptSegment, VisualMaterial, CreatorReport  # registers tables
 from . import models  # noqa: F401; registers evidence tables
-from .schemas import CreateTask, HealthView, TaskView, VideoView, SegmentView, SubtitleExport
+from .schemas import CreateTask, LocalImport, HealthView, TaskView, VideoView, SegmentView, SubtitleExport
 from .worker import Processor, SingleWorker, apply_action, missing_collector, PrerequisiteMissing
 from .evidence import segments_for_version, subtitles_text, assert_analysis_integrity, assert_report_integrity
 from .reporting import build_creator_report, export_report_markdown, ReportNotReady
-from .runtime_settings import RuntimeSettings, load_runtime_settings, save_runtime_settings
+from .runtime_settings import ApiAddressChanged, RuntimeSettings, load_runtime_settings, save_runtime_settings
 import json
 from .chatgpt_plan import ChatGPTPlanBridge, ChatGPTPlanError, make_generator
 
@@ -39,11 +41,26 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             try:
                 configuration = load_runtime_settings(data_dir)
                 with factory() as session:
-                    is_local = session.get(TaskRecord, task_id).source_kind == "local"
-                if not is_local and not enable_live and not configuration.enable_live:
+                    record = session.get(TaskRecord, task_id)
+                    kind, platform = record.source_kind, record.platform
+                if kind == "experiment":
+                    from .experiment import run_experiment
+                    await run_experiment(task_id, control, factory, data_dir, configuration)
+                    return
+                if kind == "review":
+                    from .chatgpt_plan import make_review_generator
+                    from .review import run_review
+                    await run_review(task_id, control, factory, make_review_generator(configuration, data_dir))
+                    return
+                is_local = kind == "local"
+                if platform == "douyin" and not is_local and browser_login.active():
+                    raise PrerequisiteMissing("DOUYIN_LOGIN_IN_PROGRESS", "请先完成或取消 Edge 登录，再恢复任务")
+                if platform == "wxchannels" and yuanbao_login.active():
+                    raise PrerequisiteMissing("YUANBAO_LOGIN_IN_PROGRESS", "请先完成或取消元宝登录，再恢复任务")
+                if platform == "douyin" and not is_local and not enable_live and not configuration.enable_live:
                     await missing_collector(task_id, control)
                 active_processor = (None if is_local else
-                                    build_opt_in_live_processor(factory, data_dir, configuration))
+                                    build_opt_in_live_processor(factory, data_dir, configuration, platform=platform))
             except PrerequisiteMissing:
                 raise
             except (OSError, RuntimeError, ValueError) as exc:
@@ -63,10 +80,13 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             yield
         finally:
             chatgpt.cancel()
+            codex.cancel()
+            await asyncio.to_thread(browser_login.cancel)
+            await asyncio.to_thread(yuanbao_login.cancel)
             await worker.stop()
             engine.dispose()
 
-    app = FastAPI(title="Douyin Analyst", version="0.1.5", lifespan=lifespan)
+    app = FastAPI(title="创作者内容分析台", version=HealthView().version, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://tauri.localhost", "tauri://localhost", "http://localhost:5173", "http://127.0.0.1:5173"],
@@ -80,6 +100,64 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid desktop session token")
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
+    from .verification import register_verification, measured_report
+    register_verification(api, factory)
+    from .experiment import register_experiment
+    register_experiment(api, factory, worker)
+
+    def task_works(session, ids):
+        # A single batch for history. Only expose titles from the same platform.
+        work = {}
+        rows = session.execute(select(
+            TaskVideoRecord.task_id, TaskVideoRecord.status, TaskVideoRecord.phase,
+            TaskVideoRecord.result_version, VideoRecord.title,
+        ).join(VideoRecord, VideoRecord.id == TaskVideoRecord.video_id)
+            .join(TaskRecord, TaskRecord.id == TaskVideoRecord.task_id)
+            .where(TaskVideoRecord.task_id.in_(ids), TaskRecord.platform == VideoRecord.platform)
+            .order_by(VideoRecord.platform_video_id))
+        for row in rows:
+            work.setdefault(row.task_id, []).append(row)
+        return work
+
+    def task_view(session, task, outputs=None, results=None):
+        view = TaskView.model_validate(task)
+        creator = session.get(CreatorProfile, (task.platform, task.platform_id)) if task.platform_id and task.source_kind != "local" else None
+        name = creator.display_name if creator else None
+        if not name and task.platform == "wxchannels" and task.source_kind in {"video", "review"}:
+            video = session.scalar(select(VideoRecord).join(TaskVideoRecord).where(TaskVideoRecord.task_id == task.id))
+            name = (video.source_metadata or {}).get("author_name") if video else None
+        version = None
+        if task.source_kind == "review" and task.status == "completed":
+            if outputs is not None:
+                version = outputs.get(task.id)
+            else:
+                pinned = session.get(models.ReviewOutput, task.id)
+                version = pinned.analysis_version if pinned else None
+        if task.status == "running" and task.phase == "model_analysis":
+            view.active_model = session.scalar(select(models.AnalysisRun.model_id).join(
+                TaskVideoRecord, TaskVideoRecord.video_id == models.AnalysisRun.video_id).where(
+                TaskVideoRecord.task_id == task.id, models.AnalysisRun.status == "running").limit(1))
+        reused = 0
+        if task.source_kind != "experiment":
+            items = (results if results is not None else task_works(session, [task.id])).get(task.id, [])
+            if task.source_kind != "profile" and len(items) == 1:
+                view.work_title = items[0].title or None
+            if task.source_kind == "profile" and task.status == "running":
+                view.active_works = [{"title": x.title, "phase": x.phase} for x in items if x.status == "running"]
+            if task.source_kind != "review" and task.success_count:
+                rows = [x for x in items if x.status == "completed"]
+                reused = sum(x.phase == "cached" for x in rows)
+                if task.source_kind != "profile" and len(rows) == 1:
+                    version = rows[0].result_version
+        # Also explain failures from earlier builds without disclosing raw provider errors.
+        if task.status == "failed" and task.phase == "processing_failed" and task.error_code == "RuntimeError":
+            from .codex import ERRORS
+            code = session.scalar(select(TaskVideoRecord.error_code).where(
+                TaskVideoRecord.task_id == task.id, TaskVideoRecord.status == "failed",
+                TaskVideoRecord.error_code.in_(tuple(ERRORS))).limit(1))
+            if code:
+                view = view.model_copy(update={"error_code": code, "error_message": ERRORS[code]})
+        return view.model_copy(update={"creator_name": name, "result_version": version, "reused_count": reused})
 
     @api.get("/health", response_model=HealthView)
     def health():
@@ -99,10 +177,12 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
 
     @api.post("/settings")
     def update_settings(body: RuntimeSettings):
-        if any_running():
+        if any_running() or browser_login.active() or yuanbao_login.active():
             raise HTTPException(409, "请先暂停或完成正在执行的任务，再修改配置")
         try:
             save_runtime_settings(data_dir, body, preserve_key=body.OPENAI_API_KEY is None)
+        except ApiAddressChanged:
+            raise HTTPException(409, "API 地址已更改，请输入新地址对应的密钥，或明确清除旧密钥后再保存") from None
         except OSError:
             raise HTTPException(500, "无法保存本机配置")
         return get_settings()
@@ -112,8 +192,19 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             return session.scalar(select(TaskRecord.id).where(
                 TaskRecord.status.in_(["running", "pausing", "cancelling"])).limit(1)) is not None
 
+    from .browser_login import register_browser_login_routes
+    browser_login = register_browser_login_routes(api, data_dir, lambda: any_running() or yuanbao_login.active())
+    from .yuanbao_login import register_yuanbao_routes
+    yuanbao_login = register_yuanbao_routes(api, data_dir, lambda: any_running() or browser_login.active())
     from .douyin_session import register_session_routes
-    register_session_routes(api, data_dir, any_running)
+    register_session_routes(api, data_dir, lambda: any_running() or browser_login.active())
+    from .wxchannels_api import register_wxchannels_routes
+    register_wxchannels_routes(api, data_dir, lambda: any_running() or yuanbao_login.active())
+    from .model_settings import register_model_routes
+    codex = register_model_routes(api, data_dir, any_running)
+    from .storage import register_storage_routes
+    app.state.storage_gate = register_storage_routes(app, api, data_dir,
+        lambda: browser_login.active() or yuanbao_login.active() or chatgpt.connecting or codex.status().get("status") == "pending")
 
     @api.get("/chatgpt/status")
     def chatgpt_status():
@@ -219,6 +310,8 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
         from .collection_probe import run_isolated_probe
         if any_running():
             raise HTTPException(409, "请先暂停正在执行的任务，再检测采集")
+        if browser_login.active():
+            raise HTTPException(409, "请先完成或取消 Edge 登录，再检测采集")
         configuration = load_runtime_settings(data_dir, include_api_key=False)
         from .douyin_session import load_cookie
         try:
@@ -228,6 +321,7 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
         result = run_isolated_probe(body.input_text, configuration.enable_live,
                                     configuration.cookie_file, data_dir / "scratch", cookie=cookie,
                                     collector_provider=configuration.collector_provider,
+                                    browser_background=configuration.browser_background,
                                     timeout=125 if configuration.collector_provider == "browser" else 45)
         directory = data_dir / "diagnostics"
         directory.mkdir(parents=True, exist_ok=True)
@@ -253,46 +347,89 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
                      "metrics": row.metrics, "created_at": row.created_at.isoformat()} for row in rows]
 
     @api.post("/local-videos", response_model=TaskView, status_code=201)
-    def create_local_task(body: dict[str, str]):
+    def create_local_task(body: LocalImport):
         from .local_processor import import_local_video
+        caption = body.caption.strip()
+        if len(caption) > 2000:
+            raise HTTPException(422, "发布文案最多2000字")
         try:
-            imported, fingerprint = import_local_video(Path(body.get("path", "")), data_dir)
+            imported, fingerprint = import_local_video(Path(body.path), data_dir)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
         with factory.begin() as session:
-            task = TaskRecord(input_text=str(imported), source_url=Path(body["path"]).name,
-                              source_kind="local", platform_id=fingerprint, max_videos=1)
+            task = TaskRecord(input_text=str(imported), source_url=Path(body.path).name, force_reanalyze=body.force_reanalyze,
+                              source_kind="local", platform="local", platform_id=fingerprint, max_videos=1)
             session.add(task)
             session.flush()
-            result = TaskView.model_validate(task)
+            if caption:
+                session.add(models.LocalBrief(task_id=task.id, caption=caption))
+            result = task_view(session, task)
         worker.enqueue(result.id)
         return result
+
+    @api.post("/saved-source")
+    def saved_source(body: CreateTask):
+        """Read-only. Never resolve a link remotely or match an author by nickname."""
+        try:
+            target = parse_platform_input(body.input_text)
+        except ValueError:
+            return None
+        with factory() as session:
+            if target.kind == "profile":
+                task = session.scalar(select(TaskRecord).where(
+                    TaskRecord.platform == target.platform, TaskRecord.source_kind == "profile",
+                    TaskRecord.platform_id == target.platform_id, TaskRecord.status == "completed",
+                    TaskRecord.success_count > 0).order_by(TaskRecord.created_at.desc()).limit(1))
+                if not task:
+                    return None
+                view = task_view(session, task)
+                return {"platform": target.platform, "kind": "profile", "task_id": task.id,
+                        "title": view.creator_name or "博主作品", "count": task.success_count}
+            match = (VideoRecord.platform_video_id == target.platform_id if target.platform_id
+                     else VideoRecord.source_url == target.url)
+            found = session.execute(select(VideoRecord, VideoAnalysis).join(
+                VideoAnalysis, VideoAnalysis.video_id == VideoRecord.id).where(
+                    VideoRecord.platform == target.platform, match,
+                    VideoAnalysis.result["provenance"].as_string() == "real_model"
+                ).order_by(VideoAnalysis.created_at.desc()).limit(1)).first()
+            if not found:
+                return None
+            video, analysis = found
+            return {"platform": target.platform, "kind": "video", "video_id": video.id,
+                    "title": video.title or "已收录作品", "version": analysis.analysis_version,
+                    "frames": analysis.result.get("visual_sample_count") or 0}
 
     @api.post("/tasks", response_model=TaskView, status_code=status.HTTP_201_CREATED)
     def create_task(body: CreateTask):
         try:
-            target = parse_douyin_input(body.input_text)
-        except InvalidDouyinLink as exc:
+            target = parse_platform_input(body.input_text)
+        except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         limit = 1 if target.kind == "video" else body.max_videos
         with factory.begin() as session:
             task = TaskRecord(
-                input_text=body.input_text,
+                input_text=body.input_text, force_reanalyze=body.force_reanalyze,
                 source_url=target.url,
                 source_kind=target.kind,
+                platform=target.platform,
                 platform_id=target.platform_id,
                 max_videos=limit,
             )
             session.add(task)
             session.flush()
-            result = TaskView.model_validate(task)
+            result = task_view(session, task)
         worker.enqueue(result.id)
         return result
 
     @api.get("/tasks", response_model=list[TaskView])
     def list_tasks():
         with factory() as session:
-            return [TaskView.model_validate(x) for x in session.scalars(select(TaskRecord).order_by(TaskRecord.created_at.desc()).limit(200))]
+            recent = session.scalars(select(TaskRecord).where(TaskRecord.source_kind != "experiment").order_by(TaskRecord.created_at.desc()).limit(200)).all()
+            ids = [t.id for t in recent if t.source_kind == "review"]
+            outputs = {o.task_id: o.analysis_version for o in session.scalars(select(
+                models.ReviewOutput).where(models.ReviewOutput.task_id.in_(ids)))} if ids else {}
+            results = task_works(session, [t.id for t in recent])
+            return [task_view(session, x, outputs, results) for x in recent]
 
     @api.get("/tasks/{task_id}", response_model=TaskView)
     def get_task(task_id: str):
@@ -300,7 +437,7 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             task = session.get(TaskRecord, task_id)
             if task is None:
                 raise HTTPException(status_code=404, detail="task not found")
-            return TaskView.model_validate(task)
+            return task_view(session, task)
 
     @api.post("/tasks/{task_id}/{action}", response_model=TaskView)
     def change_task(task_id: str, action: str):
@@ -314,7 +451,8 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             raise HTTPException(status_code=404, detail="task not found")
         if action == "resume":
             worker.enqueue(task.id)
-        return TaskView.model_validate(task)
+        with factory() as session:
+            return task_view(session, task)
 
     @api.get("/tasks/{task_id}/videos", response_model=list[VideoView])
     def task_videos(task_id: str):
@@ -332,6 +470,15 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             rows = session.scalars(select(VideoRecord).order_by(VideoRecord.id).limit(200)).all()
             return [VideoView.model_validate(x) for x in rows]
 
+    @api.get("/library/{platform}/{page}", response_model=list[VideoView])
+    def library_page(platform: str, page: int):
+        if page < 0 or page > 100000 or platform not in {"local", "douyin", "wxchannels"}:
+            raise HTTPException(422, "作品页参数错误")
+        with factory() as session:
+            rows = session.scalars(select(VideoRecord).filter_by(platform=platform)
+                                   .order_by(VideoRecord.id).offset(page * 100).limit(100))
+            return [VideoView.model_validate(row) for row in rows]
+
     @api.get("/videos/{video_id}")
     def video_detail(video_id: str):
         with factory() as session:
@@ -344,6 +491,8 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             versions = list(session.scalars(select(TranscriptSegment.transcript_version).where(
                 TranscriptSegment.video_id == video_id
             ).distinct()))
+            versions += list(session.scalars(select(VisualMaterial.transcript_version).where(
+                VisualMaterial.video_id == video_id).distinct()))
             return {
                 "video": VideoView.model_validate(video),
                 "transcript_versions": versions,
@@ -373,6 +522,17 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             rows = segments_for_version(session, video_id, version)
             if not rows:
                 raise HTTPException(status_code=404, detail="transcript version not found")
+            rows = [item for item in rows if getattr(item, "source_kind", "asr") in TIMED]
+            if not rows:
+                raise HTTPException(status_code=409, detail="画面或文案证据不是语音字幕，不提供 SRT/VTT")
+            analysis = session.scalar(select(VideoAnalysis).where(VideoAnalysis.video_id == video_id,
+                VideoAnalysis.transcript_version == version).order_by(VideoAnalysis.created_at.desc()))
+            if analysis and analysis.result.get("has_effective_speech"):
+                original = segments_for_version(session, video_id, analysis.result["source_transcript_version"])
+                if sorted((x.start_ms, x.end_ms, x.text, x.source_kind) for x in rows) != sorted(
+                        (x.start_ms, x.end_ms, x.text, x.source_kind) for x in original):
+                    raise HTTPException(status_code=409, detail="联合材料与原始ASR不一致，未导出")
+                rows = original
             return SubtitleExport(
                 filename=f"{video_id}-{version}.{fmt}",
                 content=subtitles_text(rows, fmt), format=fmt,
@@ -392,17 +552,51 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             return row.result
 
+    @api.post("/videos/{video_id}/analyses/{version}/review", response_model=TaskView, status_code=201)
+    async def queue_review(video_id: str, version: str):
+        with factory.begin() as session:
+            video = session.get(VideoRecord, video_id)
+            analysis = session.scalar(select(VideoAnalysis).where(
+                VideoAnalysis.video_id == video_id, VideoAnalysis.analysis_version == version))
+            if video is None or analysis is None or analysis.result.get("provenance") != "real_model":
+                raise HTTPException(404, "找不到能用于复盘的历史分析")
+            existing = session.scalar(select(TaskRecord).where(TaskRecord.source_kind == "review",
+                TaskRecord.platform_id == video_id, TaskRecord.input_text == version,
+                TaskRecord.status.in_(("queued", "running", "pausing", "paused", "blocked", "cancelling"))).limit(1))
+            if existing:
+                return task_view(session, existing)
+            task = TaskRecord(source_kind="review", platform=video.platform, platform_id=video.id,
+                input_text=version, source_url=video.source_url, max_videos=1, phase="propagation_review")
+            session.add(task)
+            session.flush()
+            session.add(TaskVideoRecord(task_id=task.id, video_id=video.id))
+            result = task_view(session, task)
+        worker.enqueue(result.id)
+        return result
+
     @api.get("/videos/{video_id}/evidence/{version}/{segment_id}", response_model=SegmentView)
     def source_evidence(video_id: str, version: str, segment_id: int):
         with factory() as session:
-            row = session.scalar(select(TranscriptSegment).where(
-                TranscriptSegment.video_id == video_id,
-                TranscriptSegment.transcript_version == version,
-                TranscriptSegment.segment_id == segment_id,
-            ))
+            row = next((item for item in segments_for_version(session, video_id, version)
+                        if item.segment_id == segment_id), None)
             if row is None:
                 raise HTTPException(status_code=404, detail="evidence segment not found")
             return SegmentView.model_validate(row)
+
+    @api.get("/videos/{video_id}/analyses/{version}/export/{fmt}")
+    def export_video_analysis(video_id: str, version: str, fmt: str):
+        if fmt not in {"md", "json"}:
+            raise HTTPException(404, "unsupported export")
+        from .video_report import export_single_video
+        with factory() as session:
+            row = session.scalar(select(VideoAnalysis).where(VideoAnalysis.video_id == video_id,
+                VideoAnalysis.analysis_version == version))
+            if row is None:
+                raise HTTPException(404, "analysis version not found")
+            try:
+                return export_single_video(session, row, fmt)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
 
     @api.post("/tasks/{task_id}/reports/build")
     def build_report(task_id: str):
@@ -438,7 +632,7 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
                 assert_report_integrity(session, row.result)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            return row.result
+            return measured_report(session, row.result)
 
     @api.get("/reports/{report_id}/export/{fmt}")
     def export_report(report_id: str, fmt: str):
@@ -452,8 +646,9 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
                 assert_report_integrity(session, row.result)
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            content = (json.dumps(row.result, ensure_ascii=False, indent=2)
-                       if fmt == "json" else export_report_markdown(row.result))
+            result = measured_report(session, row.result)
+            content = (json.dumps(result, ensure_ascii=False, indent=2)
+                       if fmt == "json" else export_report_markdown(result))
             return {"filename": f"report-{row.task_id}-{row.report_version}.{fmt}",
                     "format": fmt, "content": content}
 
@@ -475,6 +670,14 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
         with factory() as session:
             video = session.get(VideoRecord, video_id)
             if not video or not video.media_path:
+                material = session.get(VisualMaterial, video_id)
+                if material and material.asset_path:
+                    from .evidence import verify_material
+                    try:
+                        verify_material(material)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
+                    return FileResponse(material.asset_path, media_type="image/jpeg")
                 raise HTTPException(status_code=404, detail="video media unavailable")
             path = Path(video.media_path)
             if not path.is_file() or path.stat().st_size == 0:

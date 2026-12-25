@@ -1,5 +1,6 @@
 """M1/M2 job integration with TEST-ONLY provider/ASR/LLM, never live Douyin."""
 
+import asyncio
 import subprocess
 import time
 
@@ -28,7 +29,8 @@ class ProviderFixture:
     def _videos(self):
         return [VideoCandidate(f"700000000000000000{i}", AUTHOR, f"测试作品{i}", None,
                                f"https://www.douyin.com/video/700000000000000000{i}",
-                               None if self.missing_one and i == 0 else "https://www.douyinvod.com/public-test.mp4")
+                               None if self.missing_one and i == 0 else "https://www.douyinvod.com/public-test.mp4",
+                               author_name="合成博主")
                 for i in range(2)]
 
     async def author_works(self, _author_id, _max_videos):
@@ -74,6 +76,42 @@ def until_done(client, headers, task_id):
     raise AssertionError(task)
 
 
+def test_plan_rate_limit_blocks_batch_and_resumes_with_saved_joint_materials(tmp_path):
+    class RateError(RuntimeError):
+        code = "rate_limited"
+    class Limited(LLMFixture):
+        supports_visual = True
+        cache_identity = "fixture-joint-rate-limit"
+        last_run = {}
+        limited = True
+        async def generate_visual(self, materials, checkpoint=None):
+            self.last_run = {"requests": 1, "provider": "test_fixture"}
+            if self.limited:
+                raise RateError("test_fixture quota")
+            result = await super().generate([])
+            result["summary_segment_ids"] = [next(x.segment_id for x in materials if x.source_kind == "frame")]
+            return result
+    token = "test-joint-rate-limit-1234567890"
+    headers = {"X-Analyst-Token": token}
+    app = create_app(tmp_path, token)
+    model = Limited()
+    app.state.worker.processor = LiveTaskProcessor(app.state.session_factory, tmp_path, ProviderFixture(),
+        ASRFixture(), model, fake_media_download, provenance="test_fixture")
+    with TestClient(app) as client:
+        task = client.post("/api/tasks", headers=headers,
+            json={"input_text": f"https://www.douyin.com/user/{AUTHOR}"}).json()
+        state = until_done(client, headers, task["id"])
+        assert state["status"] == "blocked" and state["error_code"] == "MODEL_RATE_LIMITED"
+        with app.state.session_factory() as session:
+            assert len(list(session.scalars(select(TaskVideoRecord)))) == 1
+            assert len(list(session.scalars(select(TranscriptSegment)))) == 1
+        assert list((tmp_path / "visual").glob("*/*-coverage.json"))
+        model.limited = False
+        assert client.post(f"/api/tasks/{task['id']}/resume", headers=headers).status_code == 200
+        state = until_done(client, headers, task["id"])
+        assert state["status"] == "completed" and state["success_count"] == 2
+
+
 def test_profile_task_completes_real_ffmpeg_but_mocked_models(tmp_path):
     token = "test-xxxxxxx-yyyyyyyyy-zzzzzzz"
     headers = {"X-Analyst-Token": token}
@@ -89,6 +127,8 @@ def test_profile_task_completes_real_ffmpeg_but_mocked_models(tmp_path):
         assert state["status"] == "completed"
         assert state["success_count"] == 2 and state["failure_count"] == 0
         assert state["stop_reason"] == "end_of_list"
+        assert state["creator_name"] == "合成博主"
+        assert client.get('/api/tasks', headers=headers).json()[0]['creator_name'] == '合成博主'
         linked = client.get(f"/api/tasks/{task['id']}/videos", headers=headers).json()
         assert len(linked) == 2
         reports = client.get(f"/api/tasks/{task['id']}/reports", headers=headers).json()
@@ -125,6 +165,78 @@ def test_partial_failure_still_builds_honest_sample_report(tmp_path):
         assert report["sample"]["failed_count"] == 1
         assert report["sample"]["analyzed_count"] == 1
         assert report["sample"]["collected_count"] == 2
+
+
+def test_forced_reimport_reprocesses_media_and_pins_output_on_every_task(tmp_path):
+    calls = []
+    class Counted(LLMFixture):
+        async def generate(self, segments):
+            calls.append("model")
+            return await super().generate(segments)
+
+    class CountASR(ASRFixture):
+        def transcribe(self, audio):
+            calls.append("asr")
+            return super().transcribe(audio)
+
+    async def fetch(url, path):
+        calls.append("fetch")
+        return await fake_media_download(url, path)
+
+    token = "fixture-reimport-123456789"
+    auth = {"X-Analyst-Token": token}
+    app = create_app(tmp_path, token)
+    provider = ProviderFixture()
+    app.state.worker.processor = LiveTaskProcessor(app.state.session_factory, tmp_path, provider,
+        CountASR(), Counted(), fetch, provenance="test_fixture")
+    with TestClient(app) as client:
+        def run(force):
+            task = client.post("/api/tasks", headers=auth, json={
+                "input_text": "https://www.douyin.com/video/7000000000000000000",
+                "force_reanalyze": force}).json()
+            return until_done(client, auth, task["id"])
+        first, second, last, cached = run(False), run(True), run(True), run(False)
+        assert calls == ["fetch", "asr", "model"] * 3
+        assert len({t["result_version"] for t in [first, second, last]}) == 3
+        assert second["force_reanalyze"] and last["reused_count"] == 0
+        assert cached["result_version"] == last["result_version"] and cached["reused_count"] == 1
+        provider.missing_one = True
+        failed = run(True)
+        assert failed["status"] == "failed" and failed["result_version"] is None
+        history = {t["id"]:t for t in client.get("/api/tasks", headers=auth).json()}
+        assert history[first["id"]]["result_version"] == first["result_version"]
+        assert len(list((tmp_path/"media").rglob("*.mp4"))) == 1
+
+
+def test_profile_interleaves_independent_generators_and_pins_versions(tmp_path):
+    active, clients = set(), set()
+    overlap = []
+    class Concurrent(LLMFixture):
+        async def generate(self, segments):
+            clients.add(self)
+            active.add(self)
+            for _ in range(100):
+                if len(active)==2 or overlap:
+                    break
+                await asyncio.sleep(.01)
+            overlap.append(len(active))
+            active.remove(self)
+            return await super().generate(segments)
+
+    token = "fixture-concurrency-123456789"
+    headers = {"X-Analyst-Token": token}
+    app = create_app(tmp_path, token)
+    app.state.worker.processor = LiveTaskProcessor(app.state.session_factory, tmp_path, ProviderFixture(),
+        ASRFixture(), Concurrent(), fake_media_download, provenance="test_fixture", generator_factory=Concurrent)
+    with TestClient(app) as client:
+        task = client.post("/api/tasks", headers=headers, json={
+            "input_text": f"https://www.douyin.com/user/{AUTHOR}", "force_reanalyze":True}).json()
+        state = until_done(client, headers, task["id"])
+        assert state["success_count"]==2 and state["status"]=="completed"
+        assert len(clients)==2 and max(overlap)==2 and not active
+        with app.state.session_factory() as session:
+            for link in session.scalars(select(TaskVideoRecord)):
+                assert link.result_version.endswith(task["id"])
 
 
 def test_enabled_live_but_missing_explicit_opt_in_is_blocked(tmp_path, monkeypatch):
@@ -216,3 +328,44 @@ def test_completed_media_can_be_reused_when_new_cdn_address_is_missing(tmp_path)
         assert completed['status'] == 'completed' and completed['success_count'] == 2
         with factory() as session:
             assert len(session.scalars(select(AnalysisRun)).all()) == original_runs
+
+
+def test_media_failure_is_not_an_analysis_failure(tmp_path):
+    token = "test-collection-error-0123456789"
+    headers = {"X-Analyst-Token": token}
+    app = create_app(tmp_path, token)
+    app.state.worker.processor = LiveTaskProcessor(
+        app.state.session_factory, tmp_path, ProviderFixture(missing_one=True),
+        ASRFixture(), LLMFixture(), fake_media_download, provenance="test_fixture")
+    with TestClient(app) as client:
+        task = client.post("/api/tasks", headers=headers,
+            json={"input_text": "https://www.douyin.com/video/7000000000000000000"}).json()
+        state = until_done(client, headers, task["id"])
+        assert state["phase"] == "download_failed"
+        assert "尚未开始分析" in state["error_message"]
+        with app.state.session_factory() as session:
+            assert session.scalar(select(VideoAnalysis)) is None
+
+
+def test_model_network_stops_profile_and_preserves_materials(tmp_path):
+    class Offline(LLMFixture):
+        async def generate(self, _segments):
+            from app.codex import CodexError
+            raise CodexError("network_error", True)
+    token = "test-network-code-0123456789"
+    headers = {"X-Analyst-Token": token}
+    app = create_app(tmp_path, token)
+    app.state.worker.processor = LiveTaskProcessor(
+        app.state.session_factory, tmp_path, ProviderFixture(), ASRFixture(),
+        Offline(), fake_media_download, provenance="test_fixture")
+    with TestClient(app) as client:
+        task = client.post("/api/tasks", headers=headers,
+            json={"input_text": f"https://www.douyin.com/user/{AUTHOR}"}).json()
+        state = until_done(client, headers, task["id"])
+        assert (state["status"], state["phase"], state["error_code"]) == (
+            "blocked", "model_analysis", "MODEL_NETWORK_ERROR")
+        assert "模型" in state["error_message"]
+        with app.state.session_factory() as session:
+            assert len(list(session.scalars(select(TaskVideoRecord)))) == 1
+            assert session.scalar(select(TranscriptSegment)) is not None
+            assert session.scalar(select(VideoAnalysis)) is None

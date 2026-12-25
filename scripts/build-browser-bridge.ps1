@@ -13,6 +13,7 @@ try {
     $modules = Join-Path $runtime 'node_modules'
     New-Item -ItemType Directory -Force $modules | Out-Null
     Copy-Item 'main.mjs' $runtime -Force
+    Copy-Item 'yuanbao-trial.mjs' $runtime -Force
     Copy-Item 'package.json' $runtime -Force
     Copy-Item 'node_modules\playwright-core' $modules -Recurse -Force
     foreach ($notice in @('LICENSE', 'NOTICE', 'ThirdPartyNotices.txt')) {

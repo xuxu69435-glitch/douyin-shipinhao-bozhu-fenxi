@@ -1,4 +1,4 @@
-param([switch]$BundleMediaTools)
+param([switch]$BundleMediaTools, [switch]$ReuseBridgeDependencies)
 # Requires backend[test,collector-f2,asr,packaging] in the project Python 3.12 environment.
 $ErrorActionPreference = 'Stop'
 $projectRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
@@ -23,8 +23,15 @@ try {
     if (-not $hostLine) { throw 'Rust target triple unavailable from rustc -Vv.' }
     $hostTriple = ($hostLine -replace '^host:\s*', '').Trim()
     $env:PYINSTALLER_CONFIG_DIR = Join-Path (Split-Path -Parent $projectRoot) '.task-cache\pyinstaller'
-    & (Join-Path $PSScriptRoot 'build-chatgpt-bridge.ps1')
-    & (Join-Path $PSScriptRoot 'build-browser-bridge.ps1')
+    if ($ReuseBridgeDependencies) {
+        foreach ($entry in 'auth-helper/dist/runtime/bridge.mjs','browser-helper/dist/runtime/node_modules/playwright-core/package.json') {
+            if (-not (Test-Path -LiteralPath $entry)) { throw "Bridge not built: $entry" }
+        }
+        Copy-Item -LiteralPath browser-helper/main.mjs,browser-helper/yuanbao-trial.mjs -Destination browser-helper/dist/runtime
+    } else {
+        & (Join-Path $PSScriptRoot 'build-chatgpt-bridge.ps1')
+        & (Join-Path $PSScriptRoot 'build-browser-bridge.ps1')
+    }
     $arguments = @('-m','PyInstaller','--noconfirm','--onedir','--clean',
         '--name','douyin-analyst-backend','--paths','backend',
         '--add-data',"$(Join-Path $projectRoot 'auth-helper\dist\runtime');chatgpt-bridge",
@@ -38,6 +45,11 @@ try {
         '--copy-metadata','faster-whisper','--copy-metadata','uvicorn')
     foreach ($distribution in @('fastapi','SQLAlchemy','av','ctranslate2','onnxruntime')) {
         $arguments += @('--copy-metadata', $distribution)
+    }
+    $audioModel = Join-Path $projectRoot '.media\yamnet'
+    if ((Get-FileHash -LiteralPath (Join-Path $audioModel 'yamnet.onnx')).Hash -ne '844ee869ca5426d12c6aa1876280c40099487bda74827da1ccbeeaffbe7143dd') { throw 'YAMNet model checksum mismatch' }
+    foreach ($file in 'yamnet.onnx','LICENSE','yamnet_class_map.csv','NOTICE.txt') {
+        $arguments += @('--add-data',"$(Join-Path $audioModel $file);yamnet")
     }
     if ($BundleMediaTools) {
         foreach ($tool in @('ffmpeg','ffprobe')) {

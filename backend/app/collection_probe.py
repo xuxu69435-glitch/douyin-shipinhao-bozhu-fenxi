@@ -28,7 +28,7 @@ def new_report():
 
 
 async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda report: None, collector=None, cookie=None,
-                collector_provider="f2"):
+                collector_provider="f2", browser_background=False):
     report = new_report()
 
     def step(name, status, message):
@@ -54,10 +54,11 @@ async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda
                 cookie = read_cookie_file(cookie_file)
             if collector_provider == "browser":
                 from .browser_collector import BrowserCollector
-                collector = BrowserCollector(cookie)
+                collector = BrowserCollector(cookie, background=browser_background)
             else:
                 collector = F2Collector(cookie)
         report["collector_provider"] = collector_provider
+        report["browser_background"] = browser_background if collector_provider == "browser" else None
         report["access_mode"] = "user_imported_cookie" if cookie else "anonymous"
         if link.kind == "profile":
             author_id = await collector.profile_id(link.url)
@@ -70,9 +71,17 @@ async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda
             report["works"] = {"pages": works.pages_fetched, "unique": len(works.videos),
                                "second_page_new_ids": works.second_page_new_ids, "stop_reason": works.stop_reason}
             step("works", "passed", f"取得 {len(works.videos)} 条去重作品")
-            step("page2", "passed" if works.second_page_new_ids > 0 else "blocked",
-                 f"第二页新增 {works.second_page_new_ids} 个作品 ID")
-            sample = works.second_page_sample or works.videos[0]
+            if works.second_page_new_ids > 0:
+                step("page2", "passed", f"第二页新增 {works.second_page_new_ids} 个作品 ID")
+            elif works.pages_fetched == 1 and works.stop_reason == "end_of_list":
+                step("page2", "skipped", "平台已明确返回列表末尾，没有第二页；未将此情况记作第二页通过")
+            else:
+                step("page2", "blocked", f"第二页新增 {works.second_page_new_ids} 个作品 ID")
+            playable = [item for item in works.videos if item.content_kind != "image"]
+            report["works"]["image_posts"] = len(works.videos) - len(playable)
+            if not playable:
+                playable = works.videos
+            sample = (works.second_page_sample if works.second_page_sample in playable else None) or playable[0]
         else:
             sample = await collector.video_detail(link.url)
             report.update(author_id=sample.author_platform_id, video_id=sample.platform_video_id)
@@ -80,21 +89,28 @@ async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda
             step("works", "skipped", "单视频检测不请求作者作品列表")
             step("page2", "skipped", "单视频检测不检查分页")
         active = "media"
-        if not sample.media_url:
+        if collector_provider == "browser":
+            report["browser_window_state"] = getattr(collector, "last_window_state", None)
+        urls = list(sample.image_urls[0]) if sample.content_kind == "image" and sample.image_urls else [sample.media_url, *sample.media_urls]
+        if not any(urls):
             raise ValueError("missing_media")
         scratch_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="douyin-probe-", dir=scratch_dir) as temporary:
-            info = await download_media_candidates([sample.media_url, *sample.media_urls], Path(temporary) / "sample.mp4",
+            info = await download_media_candidates(urls, Path(temporary) / "sample.mp4",
                                                    downloader=download_verified_media)
         report["media"] = info
-        step("media", "passed", "真实下载文件已通过 FFprobe 视频流校验")
+        report["material_type"] = sample.content_kind
+        step("media", "passed", "真实原图已下载并解码校验" if sample.content_kind == "image" else "真实下载文件已通过 FFprobe 视频流校验")
         report["complete"] = all(row["status"] in {"passed", "skipped"} for row in report["steps"])
     except Exception as exc:
         status = getattr(exc, "status_code", None)
         response = getattr(exc, "response", None)
         status = status or getattr(response, "status_code", None)
         # Exception text may contain a signed CDN URL or Cookie. Keep only class/status.
-        if status in (401, 403, 429):
+        login_code = getattr(exc, "code", None)
+        if login_code in {"DOUYIN_LOGIN_REQUIRED", "DOUYIN_RELOGIN_REQUIRED", "IMAGE_POSTS_NOT_SUPPORTED", "DOUYIN_CONTENT_UNAVAILABLE"}:
+            message = str(exc)
+        elif status in (401, 403, 429):
             message = f"平台返回 HTTP {status}，当前访问未获准；尚未取得作者、作品或媒体证据"
             reason = getattr(exc, "reason", None)
             if reason in {"gateway_uifid_missing", "gateway_signature_missing"}:
@@ -103,7 +119,8 @@ async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda
                            "平台要求网页生成的安全签名，当前采集接口尚未通过；保存 Cookie 不代表该签名已具备")
         else:
             message = f"检测未通过（{type(exc).__name__}），请检查网络、访问权限和本机依赖"
-        report["error_code"] = f"HTTP_{status}" if isinstance(status, int) else type(exc).__name__
+        report["error_code"] = (login_code if login_code in {"DOUYIN_LOGIN_REQUIRED", "DOUYIN_RELOGIN_REQUIRED", "IMAGE_POSTS_NOT_SUPPORTED", "DOUYIN_CONTENT_UNAVAILABLE"}
+                                else f"HTTP_{status}" if isinstance(status, int) else type(exc).__name__)
         if active == "works":
             step("author", "blocked", "主页地址已解析，但尚未从真实作品验证作者归属")
         step(active, "blocked", message)
@@ -115,7 +132,8 @@ async def probe(text, allow_collection, cookie_file, scratch_dir, publish=lambda
     return report
 
 
-def run_isolated_probe(text, allow_collection, cookie_file, scratch_dir, timeout=45, *, cookie=None, collector_provider="f2"):
+def run_isolated_probe(text, allow_collection, cookie_file, scratch_dir, timeout=45, *, cookie=None, collector_provider="f2",
+                       browser_background=False):
     command = ([sys.executable, "--collection-probe"] if getattr(sys, "frozen", False) else
                [sys.executable, str(Path(__file__).resolve().parents[1] / "sidecar.py"), "--collection-probe"])
     # Never pass model credentials into the probe, even through inherited environment.
@@ -143,7 +161,7 @@ def run_isolated_probe(text, allow_collection, cookie_file, scratch_dir, timeout
     try:
         process.stdin.write(json.dumps({"text": text, "allow_collection": allow_collection,
             "cookie_file": cookie_file, "cookie": cookie, "collector_provider": collector_provider,
-            "scratch_dir": str(scratch_dir)}, ensure_ascii=True).encode("utf8"))
+            "browser_background": browser_background, "scratch_dir": str(scratch_dir)}, ensure_ascii=True).encode("utf8"))
         process.stdin.close()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -182,4 +200,5 @@ def probe_main():
         print(json.dumps(report, ensure_ascii=True), flush=True)
     asyncio.run(probe(payload["text"], payload["allow_collection"], payload["cookie_file"],
                       Path(payload["scratch_dir"]), publish, cookie=payload.get("cookie"),
-                      collector_provider=payload.get("collector_provider", "f2")))
+                      collector_provider=payload.get("collector_provider", "f2"),
+                      browser_background=payload.get("browser_background", False)))

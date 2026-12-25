@@ -15,7 +15,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 EXECUTABLE = None
-VIDEO = "https://www.douyin.com/video/7444000000000012345"
+VIDEO = "https://www.douyin.com/video/7100000000000000002"
 
 
 def free_port() -> int:
@@ -82,6 +82,11 @@ def run():
             assert session.json()["login_marker_present"]
             assert "fixture-cookie-secret" not in session.text
             assert "fixture-cookie-secret" not in (Path(data_dir) / "douyin-session.json").read_text()
+            login = httpx.get(f"{base}/douyin/browser-login", headers=headers, timeout=5)
+            assert login.status_code == 200 and login.json()["configured"]
+            assert login.json()["phase"] == "idle" and "fixture-cookie-secret" not in login.text
+            assert httpx.post(f"{base}/douyin/browser-login/start", timeout=3).status_code == 401
+            assert httpx.post(f"{base}/douyin/browser-login/finish", headers=headers, timeout=3).status_code == 409
             configuration = {"OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_MODEL": "fixture-model",
                              "OPENAI_API_KEY": "fixture-desktop-settings-key", "enable_live": False}
             settings = httpx.post(f"{base}/settings", headers=headers, json=configuration, timeout=5)
@@ -89,6 +94,10 @@ def run():
             assert "fixture-desktop-settings-key" not in settings.text
             if os.name == "nt":
                 assert "fixture-desktop-settings-key" not in (Path(data_dir) / "model-settings.json").read_text()
+            # The legacy route deliberately has no visual fallback. This offline
+            # silent-import check must not contact the fixture API or any model.
+            offline = {**configuration, "OPENAI_API_KEY": None, "model_provider": "chatgpt", "CHATGPT_MODEL": "fixture-model"}
+            assert httpx.post(f"{base}/settings", headers=headers, json=offline, timeout=5).status_code == 200
             synthetic = Path(data_dir) / "中文无声视频.mp4"
             subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
                             "-i", "color=c=black:s=128x96:r=4:d=1", "-c:v", "mpeg4", "-metadata",
@@ -119,10 +128,51 @@ def run():
             # No account means no remote request. This verifies the bundled Node runtime.
             models = httpx.get(f"{base}/chatgpt/models", headers=headers, timeout=15)
             assert models.status_code == 502 and "sign_in_required" in models.text, models.text
+            device = {**plan, "model_provider": "codex", "CODEX_MODEL": "fixture-codex-model", "CODEX_REASONING_EFFORT": "high"}
+            assert httpx.post(f"{base}/settings", headers=headers, json=device, timeout=5).status_code == 200
+            state = httpx.get(f"{base}/codex/status", headers=headers, timeout=10)
+            assert state.json() == {"status": "disconnected", "sharing": False}, state.text
+            models = httpx.get(f"{base}/codex/models", headers=headers, timeout=10)
+            assert models.status_code == 502 and "设备码" in models.text, models.text
+            tested = httpx.post(f"{base}/settings/test", headers=headers, timeout=10)
+            assert tested.status_code == 422 and "设备码" in tested.text, tested.text
             check = httpx.post(f"{base}/diagnostics/douyin", headers=headers,
                                json={"input_text": VIDEO}, timeout=50)
             assert check.status_code == 200 and check.json()["steps"][0]["status"] == "passed", check.text
             assert not check.json()["model_called"] and not check.json()["complete"]
+            sys.path.insert(0, str(ROOT / "backend"))
+            from app.database import build_session_factory
+            from app.models import VideoRecord, VisualMaterial, VideoAnalysis
+            from app.visual import jpeg_asset
+            from app.insights import anchor_insight
+            import hmac
+            import hashlib
+            image, digest = jpeg_asset(synthetic, Path(data_dir) / "visual-fixture", 0)
+            factory, engine = build_session_factory(Path(data_dir))
+            try:
+                with factory.begin() as session:
+                    video = VideoRecord(platform="test_fixture", platform_video_id="visual-smoke",
+                        author_platform_id="fixture", title="Synthetic image", source_url="fixture://image")
+                    session.add(video); session.flush(); visual_video_id = video.id
+                    material = VisualMaterial(video_id=video.id, transcript_version="fixture-visual", segment_id=0,
+                        source_kind="image", text="Synthetic image", asset_path=str(image), asset_sha256=digest)
+                    session.add(material); session.flush(); asset_id = material.id
+                    raw = {"summary":"Synthetic image", "summary_segment_ids":[0], "primary_domain":"测试",
+                        "secondary_topics":[], "content_format":"合成图片", "key_claims":[],
+                        "explicitly_stated_preferences":[], "discussed_entities":[]}
+                    insight = anchor_insight(raw, video.id, "fixture-visual", [material], "test_fixture")
+                    session.add(VideoAnalysis(video_id=video.id, analysis_version="fixture-analysis",
+                        transcript_version="fixture-visual", model_id="fixture", result=insight.model_dump(mode="json")))
+            finally:
+                engine.dispose()
+            evidence = httpx.get(f"{base}/videos/{visual_video_id}/evidence/fixture-visual/0", headers=headers, timeout=5)
+            assert evidence.status_code == 200 and evidence.json()["start_ms"] is None
+            assert evidence.json()["asset_id"] == asset_id and "asset_path" not in evidence.text
+            assert httpx.get(f"{base}/videos/{visual_video_id}/subtitles/fixture-visual/srt", headers=headers, timeout=5).status_code == 409
+            expires = int(time.time()) + 300
+            signature = hmac.new(token.encode(), f"{asset_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+            image_url = f"http://127.0.0.1:{port}/media/{asset_id}?expires={expires}&signature={signature}"
+            assert httpx.get(image_url, timeout=5).status_code == 200
         finally:
             stop_process(process, port, token)
         assert process.poll() is not None
@@ -133,6 +183,7 @@ def run():
             assert saved.status_code == 200 and saved.json()["id"] == task_id
             settings = httpx.get(f"{base}/settings", headers=headers, timeout=3)
             assert settings.json()["api_key_configured"] and settings.json()["OPENAI_MODEL"] == "fixture-model"
+            assert settings.json()["model_provider"] == "codex" and settings.json()["CODEX_REASONING_EFFORT"] == "high"
             session = httpx.get(f"{base}/douyin/session", headers=headers, timeout=3)
             assert session.json()["configured"] and session.json()["cookie_count"] == 5
             assert "fixture-cookie-secret" not in session.text
@@ -156,8 +207,13 @@ def run():
             "douyin_live_tested": False,
             "chatgpt_bridge_disconnected_state": "passed",
             "chatgpt_no_account_blocks_without_api_fallback": True,
+            "codex_disconnected_blocks_without_network_or_fallback": True,
+            "codex_settings_persist_after_restart": True,
             "isolated_collection_probe_without_llm": "passed",
             "synthetic_cookie_import_encryption_restart_clear": "passed",
+            "browser_login_preflight_routes_without_launch": "passed",
+            "visual_evidence_and_signed_image_fixture": "passed",
+            "visual_material_not_exported_as_subtitles": True,
         }
 
 

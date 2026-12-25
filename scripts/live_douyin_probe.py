@@ -16,6 +16,7 @@ def main():
     credentials.add_argument("--cookie-file", type=Path)
     credentials.add_argument("--data-dir", type=Path, help="read only the manually imported encrypted Douyin session")
     parser.add_argument("--collector", choices=("browser", "f2"), default="f2")
+    parser.add_argument("--show-browser", action="store_true", help="show collection window instead of running Edge headlessly")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--media-dir", type=Path, default=Path(".media/probe-scratch"),
                         help="scratch directory; sample is removed after FFprobe")
@@ -30,7 +31,8 @@ def main():
     for name, text in (("profile", args.profile), ("video", args.video)):
         if text:
             reports[name] = run_isolated_probe(text, True, str(args.cookie_file or ""), args.media_dir,
-                timeout=125 if args.collector == "browser" else 45, cookie=cookie, collector_provider=args.collector)
+                timeout=125 if args.collector == "browser" else 45, cookie=cookie, collector_provider=args.collector,
+                browser_background=not args.show_browser)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
             print(name, "passed" if reports[name]["complete"] else "not_passed", flush=True)

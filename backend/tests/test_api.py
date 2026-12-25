@@ -10,7 +10,7 @@ from app.models import TaskRecord, TaskVideoRecord, TranscriptSegment, VideoReco
 
 
 PROFILE = "https://www.douyin.com/user/MS4wLjABAAAA_TESTxyz123"
-VIDEO = "https://www.douyin.com/video/7444000000000012345"
+VIDEO = "https://www.douyin.com/video/7100000000000000002"
 
 
 def wait_for(client, auth, task_id, expected="blocked"):
@@ -25,7 +25,7 @@ def wait_for(client, auth, task_id, expected="blocked"):
 def test_auth_health(client, auth):
     assert client.get("/api/health").status_code == 401
     assert client.get("/api/health", headers={"X-Analyst-Token": "bad"}).status_code == 401
-    assert client.get("/api/health", headers=auth).json() == {"status": "ok", "stage": "M0", "version": "0.1.5"}
+    assert client.get("/api/health", headers=auth).json() == {"status": "ok", "stage": "M0", "version": client.app.version}
 
 
 def test_task_persists_and_truthfully_blocks(client, auth):
@@ -33,11 +33,38 @@ def test_task_persists_and_truthfully_blocks(client, auth):
     assert created.status_code == 201
     task_id = created.json()["id"]
     assert created.json()["max_videos"] == 30
+    assert created.json()["creator_name"] is None
     saved = wait_for(client, auth, task_id)
     assert saved["error_code"] == "R0_LIVE_COLLECTION_NOT_VERIFIED"
     assert saved["success_count"] == 0
     assert client.get("/api/tasks", headers=auth).json()[0]["id"] == task_id
     assert client.get("/api/tasks/missing", headers=auth).status_code == 404
+
+
+def test_creator_names_are_keyed_by_platform_identity_and_survive_reopen(tmp_path, auth):
+    from app.database import build_session_factory
+    from app.models import CreatorProfile
+    factory, engine = build_session_factory(tmp_path)
+    with factory.begin() as session:
+        task = TaskRecord(input_text='fixture', source_url=PROFILE, source_kind='profile',
+                          platform_id='MS4wLjABAAAA_TESTxyz123', max_videos=10, status='completed')
+        session.add(task); session.flush(); task_id = task.id
+    # Simulate an existing database from before nickname storage was introduced.
+    CreatorProfile.__table__.drop(engine)
+    engine.dispose()
+    app = create_app(tmp_path, auth['X-Analyst-Token'])
+    with TestClient(app) as client:
+        assert client.get(f'/api/tasks/{task_id}', headers=auth).json()['creator_name'] is None
+        with app.state.session_factory.begin() as session:
+            session.add(CreatorProfile(platform='douyin', platform_author_id='MS4wLjABAAAA_TESTxyz123', display_name='合成昵称'))
+            session.add(CreatorProfile(platform='test_fixture', platform_author_id='MS4wLjABAAAA_TESTxyz123', display_name='其他平台'))
+        assert client.get('/api/tasks', headers=auth).json()[0]['creator_name'] == '合成昵称'
+        with app.state.session_factory.begin() as session:
+            session.get(CreatorProfile, ('douyin', 'MS4wLjABAAAA_TESTxyz123')).display_name = '合成新昵称'
+    reopened = create_app(tmp_path, auth['X-Analyst-Token'])
+    with TestClient(reopened) as client:
+        task = client.get(f'/api/tasks/{task_id}', headers=auth).json()
+        assert task['creator_name'] == '合成新昵称' and task['status'] == 'completed'
 
 
 def test_video_limit_is_one(client, auth):
@@ -48,7 +75,7 @@ def test_video_limit_is_one(client, auth):
 
 
 def test_reject_invalid_inputs(client, auth):
-    for text in ["bad", "https://evil.example/video/7444000000000012345"]:
+    for text in ["bad", "https://evil.example/video/7100000000000000002"]:
         assert client.post("/api/tasks", json={"input_text": text}, headers=auth).status_code == 422
     assert client.post("/api/tasks", json={"input_text": PROFILE, "max_videos": 50}, headers=auth).status_code == 422
 
@@ -73,7 +100,7 @@ def test_sqlite_persists_and_fk_cascade(tmp_path, auth):
         wait_for(c, auth, task_id)
         factory = app.state.session_factory
         with factory.begin() as session:
-            video = VideoRecord(platform_video_id="7444000000000012345", author_platform_id="creator_1", source_url=VIDEO)
+            video = VideoRecord(platform_video_id="7100000000000000002", author_platform_id="creator_1", source_url=VIDEO)
             session.add(video)
             session.flush()
             session.add(TaskVideoRecord(task_id=task_id, video_id=video.id, phase="download", status="failed", error_code="MEDIA_UNAVAILABLE"))
