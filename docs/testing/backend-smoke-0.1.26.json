@@ -14,6 +14,11 @@
   "douyin_live_tested": false,
   "chatgpt_bridge_disconnected_state": "passed",
   "chatgpt_no_account_blocks_without_api_fallback": true,
+  "codex_disconnected_blocks_without_network_or_fallback": true,
+  "codex_settings_persist_after_restart": true,
   "isolated_collection_probe_without_llm": "passed",
-  "synthetic_cookie_import_encryption_restart_clear": "passed"
+  "synthetic_cookie_import_encryption_restart_clear": "passed",
+  "browser_login_preflight_routes_without_launch": "passed",
+  "visual_evidence_and_signed_image_fixture": "passed",
+  "visual_material_not_exported_as_subtitles": true
 }
