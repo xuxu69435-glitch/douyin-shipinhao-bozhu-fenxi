@@ -1,6 +1,6 @@
 {
   "test_type": "CLEAN_DATA_OFFLINE_INSTALLATION_CHECK",
-  "version": "0.1.4",
+  "version": "0.1.26",
   "platform": "Windows",
   "architecture": "AMD64",
   "python": "3.12.2",
@@ -65,6 +65,15 @@
       "details": {
         "node": "v22.20.0",
         "fresh_account": "disconnected"
+      }
+    },
+    {
+      "name": "normal_browser_bridge",
+      "status": "passed",
+      "details": {
+        "playwright": "1.65.0",
+        "edge_available": true,
+        "browser_launched": false
       }
     }
   ],
