@@ -1,0 +1,39 @@
+.evidence-nav, .grade-row, .related-items, .verify-count, .time-row {display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.evidence-nav {border-bottom:1px solid var(--line); margin:0 0 14px; gap:12px}
+.evidence-nav button {color:var(--muted); background:none; padding:8px 1px; border-radius:0; font-size:13px; border:0; border-bottom:2px solid transparent}
+.evidence-nav button[aria-pressed=true] {color:var(--accent); border-color:currentColor; font-weight:700}
+.verify-desk, .compare-desk {font-size:13px; line-height:1.7; overflow-wrap:anywhere; min-width:0}
+.verify-count {justify-content:space-between; margin:9px 0}
+.verify-desk progress {width:100%; accent-color:var(--accent); height:5px;display:block; margin:10px 0 14px}
+.verify-desk select, .verify-desk textarea {width:100%; min-width:0; margin:6px 0; display:block; font-size:13px}
+.verify-desk label, .verify-desk fieldset {display:block; min-width:0; margin:0; padding:0; border:0}
+.verify-desk legend,.verify-desk h4 {font-weight:bold; margin:14px 0 7px}
+.grade-row .plain,.verify-count .plain,.verify-count .primary {padding:6px 9px;font-size:12px}
+.grade-row button[aria-pressed=true] {background:var(--tint);border-color:var(--accent);color:var(--accent)}
+.verify-desk small,.compare-desk small {font-size:12px;color:var(--muted)}
+.compare-desk h3 {font-size:16px; margin:18px 0 8px}
+.check-entry,.annotation {padding:12px 14px; margin:8px 0; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius)}
+.check-entry.conflict {border-left:3px solid var(--accent);background:#fff5eb}
+.check-entry p,.annotation p {margin:6px 0;white-space:pre-wrap}
+.check-entry > strong, .check-entry > .text-button {color:var(--accent); font-size:12px}
+.check-entry > .text-button {margin-top:8px;display:block}
+.time-desk {background:var(--night);color:#f2e9df; padding:0 10px 10px; font-size:11px}
+.time-row {font:11px var(--mono); gap:8px; flex-wrap:nowrap}
+.time-row input {width:0; flex:1; min-width:0; accent-color:#f69b76; padding:0; cursor:pointer}
+.track {display:grid;grid-template-columns:30px 1fr;align-items:center;margin-top:3px}
+.track-body {position:relative;background:#4b423a; height:12px; cursor:crosshair; overflow:hidden; border-radius:2px}
+.track-body i,.track-body em {position:absolute; top:2px; bottom:2px; width:2px; min-width:1px;background:#91bfb2}
+.track-1 i {background:#d0b79b}
+.track-2 i,.track-3 i {width:5px; background:#ed9865; border-radius:2px}
+.track-3 i {background:#c2afe1}
+.track-body em {background:white; pointer-events:none; top:0;bottom:0;box-shadow:0 0 3px #111}
+.live-subtitle {font-size:13px;text-align:center;padding:7px 4px 0;line-height:1.55}
+.related-items {margin-top:7px;max-height:64px;overflow:auto}
+.related-items .plain {font-size:11px; padding:3px 6px; background:#40382f; color:#ffe0c9;border-color:#675749}
+.transcript-line.playing {box-shadow:inset 3px 0 #468d7c;background:#ecf2eb}
+.local-ingest textarea {width:100%;resize:vertical;max-height:115px}
+.local-ingest small {color:var(--muted);line-height:1.5}
+.review-source .current-material p {max-height:5.5em;overflow:auto}
+.verify-desk select {text-overflow:ellipsis}
+.study-jump {display:flex; flex-wrap:wrap; gap:5px;margin:8px 12px}
+.study-jump button {font-size:12px}

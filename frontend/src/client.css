@@ -1,0 +1,58 @@
+/* Product navigation and compact reading views. */
+:root {--serif:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",sans-serif;--radius:10px}
+.task-heading h1,.report-page .workspace-heading h1,.library-page .workspace-heading h1 {letter-spacing:-.02em;font-size:clamp(23px,2.2vw,30px);line-height:1.45;margin-top:0}
+.sidebar .brand strong,.work-header h2{letter-spacing:0}
+.nav,.workspace-tabs button{font-size:14px}
+.history-heading h2{font-size:17px}
+.task-query{width:200px;min-height:32px;padding:6px 10px;font-size:13px;background:var(--surface)}
+.source-heading-line,.source-heading-line label,.creator-overview span,.batch-progress>div{display:flex;align-items:center;gap:9px}
+.source-heading-line,.creator-overview span,.batch-progress>div{justify-content:space-between}
+.source-heading-line{margin-bottom:10px;min-height:28px}
+.source-heading-line label{font-weight:650;font-size:15px}
+.source-heading-line svg{color:var(--accent)}
+.source-heading-line .text-button{padding:0;font-size:13px;min-height:25px}
+.ingest,.task-list,.focus-panel{box-shadow:0 3px 10px #51321b05;border-color:var(--line)}
+.create-panel textarea{padding:13px 15px;font-size:15px;background:#fff;line-height:1.65;border-radius:7px}
+.create-panel .force-option{color:var(--muted);font-size:13px}
+.create-controls .primary{padding-inline:22px;min-height:42px;border-radius:7px}
+.ingest-utility{display:block}
+.history{margin-top:28px}
+.task-name strong{font-weight:600}
+.task-name small,.task-columns,.task-title time,.local-status{font-size:12px}
+.task-title{min-height:62px}
+.task-status {max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.focus-panel{margin-top:clamp(12px,6vh,64px)}
+.focus-subject strong{font-weight:600}
+.focus-panel .focus-status time{font-size:14px;background:var(--soft);padding:3px 12px;border-radius:5px}
+.batch-progress{display:grid;margin:-8px 0 25px;background:var(--paper);border-radius:8px;padding-inline:16px}
+.batch-progress>div{gap:20px;font-size:14px;min-height:44px}
+.batch-progress>div+div{border-top:1px solid var(--line)}
+.batch-progress span,.creator-overview strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.batch-progress b{color:var(--accent-hover);font-size:13px;white-space:nowrap;font-weight:600}
+.work-header h2{font-size:clamp(20px,2vw,26px);line-height:1.5}
+.file-panel{max-width:100%;font-size:13px}
+.file-panel summary{color:var(--accent-hover);cursor:pointer;list-style-position:inside;text-align:right;padding:7px 10px;background:var(--surface);border:1px solid var(--line);border-radius:7px;width:max-content;margin-left:auto}
+.file-panel[open]{flex-basis:100%}
+.file-panel .work-exports{padding:10px 0;justify-content:flex-end;align-items:center}
+.work-toolbar>.text-button,.work-origin{font-size:13px}
+.review-source .video-player {height:clamp(190px,32vh,370px);max-height:none}
+.still-preview summary{cursor:pointer;font-size:12px;color:#ebe3d6;padding-top:8px}
+.still-preview[open] .source-image{max-height:180px}
+.track-info>summary span{color:var(--muted);font-size:12px;font-weight:400}
+.track-info{padding:10px 14px;line-height:1.65}
+.version-note{overflow-wrap:anywhere}
+.creator-overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:17px 0 10px}
+.creator-overview button{display:grid;text-align:left;min-width:0;gap:6px;padding:14px 18px;background:var(--surface);border:1px solid var(--line);border-radius:9px}
+.creator-overview button:hover{border-color:var(--strong-line);background:var(--soft)}
+.creator-overview button[aria-pressed=true]{background:#fff7ef;border-color:#b86751}
+.creator-overview button[aria-pressed=true] span{color:var(--accent-hover);font-weight:650}
+.creator-overview span,.creator-overview small{font-size:13px;color:var(--muted)}
+.creator-overview strong{font-size:18px}
+.creator-overview svg{width:15px}
+.creator-overview + .breakdown-nav{display:flex;align-items:center}
+.creator-overview + .breakdown-nav strong{margin-right:auto;font-size:16px}
+.report-page .report-summary{margin-top:16px;padding:15px 20px}
+.report-page .report-controls{border-block:0;padding:0}
+.report-controls .text-button{font-size:13px}
+.report-page .workspace-heading{margin-bottom:13px}
+@media(max-width:960px){.creator-overview button{padding:13px}.task-query{width:145px}.task-status{font-size:11px}}

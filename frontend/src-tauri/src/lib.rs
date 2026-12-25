@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 
 mod process_job;
 mod smoke;
+mod storage;
 use process_job::ProcessJob;
 
 #[derive(Clone)]
@@ -29,6 +31,12 @@ struct BackendState {
     exiting: AtomicBool,
 }
 
+struct StorageState {
+    default_dir: PathBuf,
+    selection: Mutex<Option<PathBuf>>,
+    changing: AtomicBool,
+}
+
 #[tauri::command]
 async fn backend_request(
     state: State<'_, BackendState>,
@@ -37,7 +45,7 @@ async fn backend_request(
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     // Avoid open proxy behavior; the renderer can only call our own API.
-    if !path.starts_with("/api/")
+    if !path.starts_with("/api/") || path.starts_with("/api/storage/")
         || !path.chars().all(|c| c.is_ascii_alphanumeric() || "_-/".contains(c))
     {
         return Err("invalid API path".to_string());
@@ -48,6 +56,8 @@ async fn backend_request(
     let connection = state.connection.clone();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(if path == "/api/settings/test" { 210 }
+            else if path == "/api/codex/catalog" || path == "/api/codex/models" { 90 }
+            else if path == "/api/diagnostics/wxchannels" { 330 }
             else if path == "/api/diagnostics/douyin" { 150 } else { 60 }))
         .build()
         .map_err(|e| e.to_string())?;
@@ -62,6 +72,53 @@ async fn backend_request(
         return Err(format!("HTTP {}: {}", status, value.get("detail").and_then(|x| x.as_str()).unwrap_or("request failed")));
     }
     Ok(value)
+}
+
+#[tauri::command]
+async fn select_data_directory(app: tauri::AppHandle, state: State<'_, StorageState>) -> Result<Option<String>, String> {
+    if state.changing.load(Ordering::SeqCst) { return Err("数据正在迁移".into()); }
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog().file().set_title("选择数据保存文件夹")
+            .blocking_pick_folder().map(|file| file.into_path().map(|path| path.join(storage::DATA_FOLDER))
+                .map_err(|e| e.to_string())).transpose()
+    }).await.map_err(|e| e.to_string())??;
+    *state.selection.lock().map_err(|e| e.to_string())? = selected.clone();
+    Ok(selected.map(|path| path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn migrate_data_directory(app: tauri::AppHandle, state: State<'_, StorageState>, destination: String) -> Result<(), String> {
+    let selected = state.selection.lock().map_err(|e| e.to_string())?.clone();
+    if selected.as_ref() != Some(&PathBuf::from(&destination)) { return Err("请通过文件夹选择器确认保存位置".into()); }
+    if state.changing.swap(true, Ordering::SeqCst) { return Err("数据正在迁移".into()); }
+    let connection = app.state::<BackendState>().connection.clone();
+    let result = async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(1800)).build().map_err(|e| e.to_string())?;
+        let response = client.post(format!("{}/api/storage/migrate", connection.base_url))
+            .header("X-Analyst-Token", &connection.token).json(&serde_json::json!({"destination":destination}))
+            .send().await.map_err(|e| format!("迁移未完成，当前仍使用原目录：{e}"))?;
+        let status = response.status();
+        let result: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() { return Err(result["detail"].as_str().unwrap_or("迁移失败，原数据保留").to_string()); }
+        if result["destination"].as_str() != Some(&destination) || result["evidence_verified"] != true {
+            return Err("迁移结果未通过核验，未切换目录".into());
+        }
+        if let Err(error) = storage::save(&state.default_dir, &PathBuf::from(&destination)) {
+            return Err(format!("保存新位置失败，副本已保留，当前仍使用原目录：{error}"));
+        }
+        app.state::<BackendState>().exiting.store(true, Ordering::SeqCst);
+        shutdown_backend(&app).await;
+        app.request_restart();
+        Ok(())
+    }.await;
+    if result.is_err() {
+        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+            let _ = client.post(format!("{}/api/storage/abort", connection.base_url))
+                .header("X-Analyst-Token", &connection.token).send().await;
+        }
+        state.changing.store(false, Ordering::SeqCst);
+    }
+    result
 }
 
 #[tauri::command]
@@ -115,6 +172,20 @@ fn stop_backend(handle: &tauri::AppHandle) {
     }
 }
 
+async fn shutdown_backend(handle: &tauri::AppHandle) {
+    let connection = handle.state::<BackendState>().connection.clone();
+    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
+        let _ = client.post(format!("{}/api/shutdown", connection.base_url))
+            .header("X-Analyst-Token", connection.token).send().await;
+    }
+    for _ in 0..12 {
+        let stopped = handle.state::<BackendState>().child.lock().map(|child| child.is_none()).unwrap_or(false);
+        if stopped { break; }
+        tokio_sleep().await;
+    }
+    stop_backend(handle);
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -127,14 +198,21 @@ pub fn run() {
             drop(listener);
 
             let smoke_mode = std::env::args().any(|argument| argument == "--smoke-test");
-            let data_dir = if smoke_mode {
+            let default_dir = if smoke_mode {
                 std::path::PathBuf::from(std::env::var("ANALYST_SMOKE_DATA_DIR")
                     .map_err(|_| "smoke tests require an isolated ANALYST_SMOKE_DATA_DIR")?)
             } else { app.path().app_local_data_dir()? };
+            let data_dir = storage::resolve(&default_dir).map_err(|error| {
+                if !smoke_mode {
+                    app.dialog().message(&error).title("数据保存位置不可用").blocking_show();
+                }
+                error
+            })?;
             if smoke_mode {
                 if let Some(window) = app.get_webview_window("main") { window.hide()?; }
             }
             fs::create_dir_all(&data_dir)?;
+            app.manage(StorageState { default_dir, selection: Mutex::new(None), changing: AtomicBool::new(false) });
             let token = uuid::Uuid::new_v4().simple().to_string();
             let command = app
                 .shell()
@@ -184,6 +262,7 @@ pub fn run() {
                     let result = smoke::run(&handle).await;
                     let success = result.is_ok();
                     let report = result.unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}));
+                    if report["storage_restarting"] == true { return; }
                     if let Ok(path) = std::env::var("ANALYST_SMOKE_REPORT") {
                         let _ = fs::write(path, serde_json::to_vec_pretty(&report).unwrap_or_default());
                     }
@@ -192,7 +271,8 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![backend_request, backend_media_url, select_local_video, save_export])
+        .invoke_handler(tauri::generate_handler![backend_request, backend_media_url, select_local_video, save_export,
+            select_data_directory, migrate_data_directory])
         .build(tauri::generate_context!())
         .expect("failed to build Tauri application")
         .run(|app, event| {
@@ -201,20 +281,9 @@ pub fn run() {
                     let state = app.state::<BackendState>();
                     if state.exiting.swap(true, Ordering::SeqCst) { return; }
                     api.prevent_exit();
-                    let connection = state.connection.clone();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
-                            let _ = client.post(format!("{}/api/shutdown", connection.base_url))
-                                .header("X-Analyst-Token", connection.token).send().await;
-                        }
-                        for _ in 0..12 {
-                            let stopped = handle.state::<BackendState>().child.lock()
-                                .map(|child| child.is_none()).unwrap_or(false);
-                            if stopped { break; }
-                            tokio_sleep().await;
-                        }
-                        stop_backend(&handle);
+                        shutdown_backend(&handle).await;
                         handle.exit(0);
                     });
                 }

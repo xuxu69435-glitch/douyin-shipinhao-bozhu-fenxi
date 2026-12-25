@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use tauri::Manager;
-use crate::{BackendState, backend_request, backend_media_url, tokio_sleep};
+use crate::{BackendState, StorageState, backend_request, backend_media_url, migrate_data_directory, storage, tokio_sleep};
 
 async fn request(app: &tauri::AppHandle, path: &str, method: &str, body: Option<Value>) -> Result<Value, String> {
     backend_request(app.state::<BackendState>(), path.into(), method.into(), body).await
@@ -18,13 +18,16 @@ pub async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
     if request(app, "/not-allowed", "GET", None).await.is_ok() {
         return Err("proxy accepted an invalid path".into());
     }
+    if request(app, "/api/storage/migrate", "POST", Some(json!({"destination":"unselected"}))).await.is_ok() {
+        return Err("renderer bypassed native storage selection".into());
+    }
     let settings = request(app, "/api/settings", "GET", None).await?;
     if settings.get("OPENAI_API_KEY").is_some() { return Err("settings exposed the API key".into()); }
     let diagnostics = request(app, "/api/diagnostics", "GET", None).await?;
     let asr = request(app, "/api/diagnostics/asr", "GET", None).await?;
     let previous = request(app, "/api/tasks", "GET", None).await?;
     let task = request(app, "/api/tasks", "POST", Some(json!({
-        "input_text": "https://www.douyin.com/video/7444000000000012345"
+        "input_text": "https://www.douyin.com/video/7100000000000000002"
     }))).await?;
     let id = task["id"].as_str().ok_or("task ID missing")?;
     let mut blocked = false;
@@ -48,9 +51,28 @@ pub async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
     }
     let sidecar_pid = app.state::<BackendState>().child.lock().ok()
         .and_then(|child| child.as_ref().map(|child| child.pid()));
+    let mut custom_storage_verified = false;
+    if let Ok(parent) = std::env::var("ANALYST_SMOKE_MIGRATE_PARENT") {
+        let destination = std::path::PathBuf::from(parent).join(storage::DATA_FOLDER);
+        custom_storage_verified = diagnostics["data_dir"].as_str()
+            .map(|path| std::path::PathBuf::from(path) == destination).unwrap_or(false);
+        if !custom_storage_verified {
+            if migrate_data_directory(app.clone(), app.state::<StorageState>(), destination.to_string_lossy().to_string()).await.is_ok() {
+                return Err("storage migration accepted an unselected path".into());
+            }
+            let first = std::env::var("ANALYST_SMOKE_STORAGE_FIRST_REPORT").map_err(|e| e.to_string())?;
+            std::fs::write(first, serde_json::to_vec(&json!({"host_pid":std::process::id(),"sidecar_pid":sidecar_pid}))
+                .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            // Native selection is injected only in the explicitly isolated smoke mode.
+            *app.state::<StorageState>().selection.lock().map_err(|e| e.to_string())? = Some(destination.clone());
+            migrate_data_directory(app.clone(), app.state::<StorageState>(), destination.to_string_lossy().to_string()).await?;
+            return Ok(json!({"storage_restarting":true}));
+        }
+    }
     Ok(json!({"ok": true, "type": "OFFLINE_TAURI_SIDECAR_SMOKE",
         "authenticated_proxy": true, "invalid_proxy_path_rejected": true,
         "settings_key_not_exposed": true, "blocked_sample": true,
+        "host_pid": std::process::id(), "custom_storage_verified":custom_storage_verified,
         "previous_task_count": previous.as_array().map(|tasks| tasks.len()).unwrap_or(0),
         "sidecar_pid": sidecar_pid, "backend_pid": diagnostics["process_id"],
         "bundled_ffmpeg": diagnostics["ffmpeg"], "bundled_ffprobe": diagnostics["ffprobe"],

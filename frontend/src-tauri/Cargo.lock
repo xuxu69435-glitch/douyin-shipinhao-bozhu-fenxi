@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "douyin-analyst-desktop"
-version = "0.1.5"
+version = "0.1.26"
 dependencies = [
  "hex",
  "hmac",

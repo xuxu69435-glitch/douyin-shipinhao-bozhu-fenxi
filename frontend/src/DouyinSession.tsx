@@ -9,12 +9,17 @@ export default function DouyinSession() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  useEffect(() => { void apiRequest<Session>('/api/douyin/session').then(setSession).catch(err => setError(String(err))); }, []);
+  useEffect(() => {
+    const refresh = () => { void apiRequest<Session>('/api/douyin/session').then(setSession).catch(err => setError(String(err))); };
+    refresh(); window.addEventListener('douyin-session-updated', refresh);
+    return () => window.removeEventListener('douyin-session-updated', refresh);
+  }, []);
   const save = async (clear = false) => {
     setBusy(true); setError(''); setMessage('');
     try {
       setSession(await apiRequest<Session>(clear ? '/api/douyin/session/clear' : '/api/douyin/session', 'POST', clear ? undefined : { cookie }));
       setCookie('');
+      window.dispatchEvent(new Event('douyin-session-updated'));
       setMessage(clear ? '已清除加密保存的登录状态。' : '已在本机加密保存。请回任务中心检测原链接，确认平台当前允许访问。');
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
