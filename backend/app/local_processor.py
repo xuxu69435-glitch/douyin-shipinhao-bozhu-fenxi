@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .models import TaskRecord, TaskVideoRecord, LocalBrief
 from .pipeline import analyze_media, sha256_file
-from .transcription import FasterWhisperTranscriber
+from .resources import configured_transcriber
 from .worker import PrerequisiteMissing
 
 
@@ -51,7 +51,7 @@ async def run_local_task(task_id, control, factory, data_dir, configuration):
         platform="local", platform_video_id=fingerprint,
         author_platform_id="local-file-no-platform-author", title=title, local_caption=brief.caption if brief else "",
         source_url=f"local://sha256/{fingerprint}",
-        transcriber=FasterWhisperTranscriber(configuration.whisper_model),
+        transcriber=configured_transcriber(configuration),
         generator=generator, progress=progress, fresh_id=task_id if task.force_reanalyze else "",
         checkpoint=control.checkpoint,
     )

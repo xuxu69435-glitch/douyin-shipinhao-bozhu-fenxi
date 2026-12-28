@@ -21,7 +21,8 @@ from .media import download_verified_media, download_media_candidates
 from .models import CreatorProfile, TaskRecord, TaskVideoRecord, VideoRecord
 from .pipeline import analyze_media, sha256_file
 from .reporting import build_creator_report
-from .transcription import FasterWhisperTranscriber
+from .resources import configured_transcriber
+from .live_progress import bind_video, emit, timed
 from .worker import PrerequisiteMissing, WorkerControl, TaskPaused, TaskCancelled
 
 
@@ -177,6 +178,7 @@ class LiveTaskProcessor:
         async def process(candidate, generator):
             await control.checkpoint()
             video_id, assoc_id = self.associate(task_id, candidate)
+            bind_video(video_id, candidate.title)
             collecting = candidate.content_kind != "image"
             common = dict(factory=self.factory, scratch_dir=self.data_dir / "scratch",
                 platform=self.platform, platform_video_id=candidate.platform_video_id,
@@ -186,7 +188,9 @@ class LiveTaskProcessor:
             try:
                 self.stage(task_id, assoc_id, "download_media" if collecting else "visual_and_caption", "running")
                 if collecting:
-                    path, digest = await self.import_media(video_id, candidate, control, fresh_id)
+                    emit("status", "正在准备原片")
+                    with timed("准备原片"):
+                        path, digest = await self.import_media(video_id, candidate, control, fresh_id)
                     await control.checkpoint()
                     collecting = False
                     self.stage(task_id, assoc_id, "transcribe_and_analyze", "running")
@@ -222,7 +226,7 @@ class LiveTaskProcessor:
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(consume(self.generator))
-                if self.generator_factory:
+                if self.generator_factory and not getattr(self.transcriber, "low_memory", False):
                     for _ in range(min(2, len(candidates)-1)):
                         group.create_task(consume(self.generator_factory()))
         except ExceptionGroup as errors:
@@ -297,7 +301,7 @@ def build_opt_in_live_processor(factory: sessionmaker[Session], data_dir: Path, 
         from .yuanbao import channels_collector
         from .chatgpt_plan import make_review_generator
         return LiveTaskProcessor(factory, data_dir, channels_collector(configuration, data_dir),
-            FasterWhisperTranscriber(configuration.whisper_model), make_review_generator(configuration, data_dir),
+            configured_transcriber(configuration), make_review_generator(configuration, data_dir),
             platform="wxchannels", generator_factory=lambda: make_review_generator(configuration, data_dir))
     if platform != "douyin":
         raise ValueError("Unsupported collection platform")
@@ -313,6 +317,6 @@ def build_opt_in_live_processor(factory: sessionmaker[Session], data_dir: Path, 
     else:
         collector = F2Collector(cookie)
     return LiveTaskProcessor(
-        factory, data_dir, collector, FasterWhisperTranscriber(configuration.whisper_model),
+        factory, data_dir, collector, configured_transcriber(configuration),
         generator, generator_factory=lambda: make_review_generator(configuration, data_dir),
     )

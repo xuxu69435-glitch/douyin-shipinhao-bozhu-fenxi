@@ -79,7 +79,7 @@ def select_frames(frames, duration):
                  "画面变化分数不等于运镜；未覆盖的帧间动作与声音不作断言。"}
 
 
-async def sample_video(source, directory, duration, checkpoint=None):
+async def sample_video(source, directory, duration, checkpoint=None, *, low_memory=False):
     if not 0 < duration <= MAX_DURATION_SECONDS:
         raise ValueError("每秒画面分析支持最长30分钟；超出时请拆分视频，未截断或降采样")
     directory = Path(directory).resolve()
@@ -90,11 +90,12 @@ async def sample_video(source, directory, duration, checkpoint=None):
         if temporary.parent != directory:
             raise ValueError("画面临时目录越界")
         command = [media_executable("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-threads", "1" if low_memory else "2", "-filter_threads", "1" if low_memory else "2",
             "-i", str(Path(source).resolve()), "-map", "0:v:0", "-an", "-sn", "-dn", "-vf",
             "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.249)',"
             "scale=960:960:force_original_aspect_ratio=decrease,scdet=threshold=10,"
             "metadata=mode=print:file=index.txt", "-fps_mode", "vfr", "-pix_fmt", "yuvj420p",
-            "-q:v", "5", "frame-%06d.jpg"]
+            "-threads", "1" if low_memory else "2", "-q:v", "5", "frame-%06d.jpg"]
         with (temporary / "ffmpeg-error.txt").open("wb") as error_file:
             process = subprocess.Popen(command, cwd=temporary, stdout=subprocess.DEVNULL,
                                        stderr=error_file, **subprocess_options())

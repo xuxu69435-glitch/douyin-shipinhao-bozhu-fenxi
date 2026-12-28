@@ -11,10 +11,11 @@ import re
 import subprocess
 from typing import Iterable
 
+from .live_progress import emit
 from .media import media_executable, subprocess_options
 from .screen_ocr import sample_lines
 
-POLICY = "subtitle-first-v2"
+POLICY = "subtitle-first-v2" if os.name == "nt" else "subtitle-first-tesseract-v1"
 TIMED = {"asr", "embedded", "ocr"}
 
 
@@ -58,6 +59,8 @@ def embedded(path,info,duration):
                 capture_output=True,timeout=45,check=True,**subprocess_options())
             cues=parse_srt(output.stdout.decode("utf-8-sig"),duration)
             if cues:
+                for cue in cues:
+                    emit("embedded", cue.text, start_ms=cue.start_ms, end_ms=cue.end_ms)
                 return cues
         except (OSError,UnicodeError,subprocess.SubprocessError):
             continue
@@ -158,26 +161,66 @@ def gaps(cues,duration):
         yield cursor,duration
 
 
-async def originals(path,info,duration,checkpoint,progress):
-    priority=await asyncio.to_thread(embedded,path,info,duration)
-    if os.name!="nt" or not duration or duration>1800000:
+def _read_chunk(path, start, stop, low_memory, previewed):
+    """Preview repeated lines while the native reader is still running.
+
+    These candidates never enter the evidence store directly. The original
+    full-track band, duration and overlap checks below decide the final cues.
+    """
+    rows = []
+    previous = {}
+    for row in sample_lines(path, start/1000, (stop-start)/1000, low_memory=low_memory):
+        rows.append(row)
+        for frame, band, text in _candidates([row]):
+            last, y, first = previous.get(text, (-10, -10, frame))
+            if frame - last > 2 or abs(y - band) > 1:
+                first = frame
+            previous[text] = (frame, band, first)
+            begin = start + round((first - 1) * 1000 / 3)
+            end = min(stop, start + round(frame * 1000 / 3))
+            if frame > first and end > begin and (begin, text) not in previewed:
+                emit("ocr", text, start_ms=begin, end_ms=end)
+                previewed.add((begin, text))
+    return rows
+
+
+async def screen(path, priority, duration, checkpoint, progress, *, low_memory=False):
+    """Supplement embedded text with OCR independently of speech decoding."""
+    if not duration or duration>1800000:
         return priority
     samples=[]
+    previewed = set()
+    chunk_ms = 30_000 if low_memory else 60_000
+    missing = list(gaps(priority, duration))
     try:
-        for start in range(0,duration,60000):
+        for start in range(0,duration,chunk_ms):
             if checkpoint:
                 await checkpoint()
-            stop=min(start+60000,duration)
-            if not any(min(b,stop)-max(a,start)>=400 for a,b in gaps(priority,duration)):
+            stop=min(start+chunk_ms,duration)
+            if not any(min(b,stop)-max(a,start)>=400 for a,b in missing):
                 continue
             if progress:
                 progress("subtitle_screen")
-            chunk=await asyncio.to_thread(lambda:list(sample_lines(path,start/1000,(stop-start)/1000)))
-            chunk=await asyncio.to_thread(_refine,path,start/1000,(stop-start)/1000,chunk)
+            emit("status", f"正在识别第 {start//1000} 至 {(stop+999)//1000} 秒的画面字幕")
+            chunk = await asyncio.to_thread(_read_chunk, path, start, stop, low_memory, previewed)
+            if not low_memory:
+                if checkpoint:
+                    await checkpoint()
+                chunk=await asyncio.to_thread(_refine,path,start/1000,(stop-start)/1000,chunk)
             samples.extend((idx+start*3//1000,*row) for idx,*row in chunk)
     except (OSError,subprocess.SubprocessError):
-        pass  # Absence of the Windows OCR language pack must not disable ASR.
-    return priority+visible_lines(samples,duration)
+        engine = "Windows 中文 OCR 语言包" if os.name == "nt" else "Tesseract 和 chi_sim 语言包"
+        emit("status", f"画面字幕识别不可用，请检查 {engine}。将使用已提取的字幕和可用语音。")
+    cues = visible_lines(samples,duration)
+    for cue in cues:
+        if (cue.start_ms, cue.text) not in previewed:
+            emit("ocr", cue.text, start_ms=cue.start_ms, end_ms=cue.end_ms)
+    return priority + cues
+
+
+async def originals(path, info, duration, checkpoint, progress, *, low_memory=False):
+    priority = await asyncio.to_thread(embedded, path, info, duration)
+    return await screen(path, priority, duration, checkpoint, progress, low_memory=low_memory)
 
 
 def preferred(cues: Iterable[Cue],duration):

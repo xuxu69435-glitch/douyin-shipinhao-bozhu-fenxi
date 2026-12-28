@@ -22,7 +22,7 @@ from app.links import parse_douyin_input, resolve_short_link
 from app.models import AnalysisRun, CreatorReport, TaskRecord, TaskVideoRecord, VideoAnalysis, VideoRecord
 from app.reporting import export_report_markdown
 from app.runtime_settings import load_runtime_settings
-from app.transcription import FasterWhisperTranscriber
+from app.resources import configured_transcriber
 from app.worker import SingleWorker, apply_action
 
 
@@ -46,7 +46,7 @@ async def run(args):
     factory, engine = build_session_factory(args.data_dir)
     worker = SingleWorker(factory, LiveTaskProcessor(
         factory, args.data_dir, BrowserCollector(cookie, background=configuration.browser_background),
-        FasterWhisperTranscriber(configuration.whisper_model),
+        configured_transcriber(configuration),
         make_generator(configuration, args.config_dir),
     ))
     started = time.monotonic()

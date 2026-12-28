@@ -20,6 +20,7 @@ from .transcription import Transcriber, FasterWhisperTranscriber
 from . import subtitle_track, soundtrack
 from .models import AudioProfile
 from .worker import TaskPaused, TaskCancelled
+from .live_progress import bind_video, emit, timed
 
 
 @dataclass(frozen=True)
@@ -81,10 +82,14 @@ async def run_analysis(factory, generator, video_id, version, material_version, 
             await checkpoint()
         if progress:
             progress("model_analysis")
-        if visual:
-            draft = await generator.generate_visual(materials, **({"checkpoint": checkpoint} if checkpoint else {}))
-        else:
-            draft = await generator.generate(materials)
+        with timed("模型分析"):
+            if visual:
+                draft = await generator.generate_visual(materials, **({"checkpoint": checkpoint} if checkpoint else {}))
+            else:
+                draft = await generator.generate(materials)
+        if checkpoint:
+            await checkpoint()
+        emit("status", "正在核对材料引用与时间位置")
         if progress:
             progress("verify_evidence")
         result = anchor_insight(draft, video_id, material_version, materials, provenance).model_dump(mode="json")
@@ -109,6 +114,112 @@ async def run_analysis(factory, generator, video_id, version, material_version, 
             session.get(VideoRecord, video_id).processing_status = ready if interrupted else "analysis_failed"
         raise
     return ProcessingOutcome(video_id, "analyzed", material_version, version, reused, False)
+
+
+async def _audio_thread(function, *args):
+    # Cancelling a to_thread await does not stop the underlying native call.
+    # Do not unlink a WAV while FFmpeg, Whisper or YAMNet still has it open.
+    job = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        await asyncio.gather(job, return_exceptions=True)
+        raise
+
+
+async def _prepare_tracks(path, audio_path, info, transcriber, use_subtitles, detect_music,
+                          frame_directory, checkpoint, progress):
+    from .frame_sampling import sample_video
+    duration = float(info.get("format", {}).get("duration", 0))
+    duration_ms = round(duration * 1000)
+    low = getattr(transcriber, "low_memory", False)
+    if low:
+        emit("status", "低内存模式 · tiny 语音识别，逐条处理作品")
+    priority = []
+    if use_subtitles:
+        if progress:
+            progress("subtitle_track")
+        emit("status", "正在检查内嵌字幕")
+        priority = await asyncio.to_thread(subtitle_track.embedded, path, info, duration_ms)
+    if checkpoint:
+        await checkpoint()
+
+    def needs_speech(cues):
+        return not cues or any(b - a >= 180 for a, b in subtitle_track.gaps(
+            subtitle_track.preferred(cues, duration_ms), duration_ms))
+
+    speech = needs_speech(priority)
+    if not speech:
+        emit("status", "内嵌字幕已覆盖全片，跳过画面识别和语音转写")
+    elif use_subtitles:
+        emit("status", "正在并行提取画面字幕与音轨")
+    if progress and speech:
+        progress("subtitle_parallel" if use_subtitles else "speech_fill")
+
+    async def read_screen():
+        if not use_subtitles or not speech:
+            return priority
+        with timed("画面字幕识别"):
+            return await subtitle_track.screen(path, priority, duration_ms, checkpoint, None, low_memory=low)
+
+    async def frames():
+        if frame_directory is None:
+            return None
+        emit("status", "正在提取关键帧和连续画面")
+        with timed("提取画面"):
+            return await sample_video(path, frame_directory, duration, checkpoint, low_memory=low)
+
+    async def audio(screen_task):
+        result = profile = screened = None
+        if not (speech or detect_music):
+            return result, screened, profile
+        try:
+            with timed("提取音轨"):
+                audio_file = await _audio_thread(extract_audio, path, audio_path, info)
+            if audio_file is None:
+                emit("status", "未检测到音轨，跳过语音转写")
+                return result, screened, profile
+            if speech and (not screen_task.done() or needs_speech(screen_task.result())):
+                if checkpoint:
+                    await checkpoint()
+                emit("status", "正在识别语音")
+                try:
+                    with timed("语音识别"):
+                        result = await _audio_thread(transcriber.transcribe, audio_path)
+                except (TaskPaused, TaskCancelled):
+                    raise
+                except Exception:
+                    # An unavailable speech engine must not block a complete OCR track.
+                    if needs_speech(await screen_task):
+                        raise
+                    emit("status", "语音识别不可用，画面字幕已覆盖全片")
+            if detect_music:
+                if checkpoint:
+                    await checkpoint()
+                emit("status", "正在区分讲话与背景音乐")
+                with timed("音轨筛选"):
+                    screened, profile = await _audio_thread(
+                        soundtrack.analyze_track, audio_path, result.segments if result else ())
+            return result, screened, profile
+        finally:
+            audio_path.unlink(missing_ok=True)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            screen_task = group.create_task(read_screen())
+            speech_task = group.create_task(audio(screen_task))
+            frame_task = None if low else group.create_task(frames())
+    except ExceptionGroup as errors:
+        raise errors.exceptions[0] from None
+    if checkpoint:
+        await checkpoint()
+    # Limit decoder overlap on small hosts. The priority of subtitles is
+    # deterministic even when the three branches complete in different orders.
+    if low and frame_directory is not None and progress:
+        progress("sample_frames")
+    sampled = await frames() if low else frame_task.result()
+    result, screened, profile = speech_task.result()
+    return screen_task.result(), result, screened, profile, sampled
 
 
 async def analyze_media(
@@ -181,8 +292,10 @@ async def analyze_media(
         video.media_sha256 = media_hash
         video.processing_status = "media_ready"
         video_id = video.id
+        bind_video(video_id, title)
         previous = cached_result(session, video_id, analysis_version, fresh_id)
         if previous:
+            emit("status", "已核对并复用相同材料的历史报告")
             video.processing_status = "analyzed"
             return previous
         stored = session.get(AudioProfile, (video_id, transcript_version)) if detect_music else None
@@ -193,6 +306,8 @@ async def analyze_media(
         ).order_by(TranscriptSegment.segment_id)))
 
     reused_transcript = bool(cached_segments)
+    if reused_transcript:
+        emit("status", f"复用已保存的 {len(cached_segments)} 段字幕")
     sampled = None
     async def analyze_frames(segments=()):
         from .visual import analyze_visual
@@ -201,55 +316,20 @@ async def analyze_media(
             source_url=source_url, generator=generator, file_path=file_path, provenance=provenance,
             transcript_segments=segments, source_transcript_version=transcript_version, local_caption=local_caption,
             reused_transcript=reused_transcript, checkpoint=checkpoint, progress=progress,
-            analysis_version=analysis_version, media_hash=media_hash, duration=duration, sampled=sampled, audio_profile=audio_profile)
+            analysis_version=analysis_version, media_hash=media_hash, duration=duration, sampled=sampled,
+            audio_profile=audio_profile, low_memory=getattr(transcriber, "low_memory", False))
 
     if not reused_transcript:
         scratch_dir.mkdir(parents=True, exist_ok=True)
         audio_path = scratch_dir / f"{video_id}-{media_hash[:12]}.wav"
         try:
             duration_ms = round(float(media_info.get("format", {}).get("duration", 0)) * 1000)
-            cues = []
-            if use_subtitles:
-                if progress:
-                    progress("subtitle_track")
-                cues = await subtitle_track.originals(file_path, media_info, duration_ms, checkpoint, progress)
-            if checkpoint:
-                await checkpoint()
-            # Do not run ASR when the selected captions already cover the entire timeline.
-            needs_speech = not cues or any(b-a >= 180 for a,b in subtitle_track.gaps(
-                subtitle_track.preferred(cues,duration_ms),duration_ms))
-            if needs_speech and progress:
-                progress("speech_fill")
-            result = None
-            screened = None
-            if (needs_speech or detect_music) and await asyncio.to_thread(extract_audio, file_path, audio_path, media_info) is not None:
-                try:
-                    if not needs_speech:
-                        pass
-                    elif visual:
-                        from .frame_sampling import sample_video
-                        from .visual import asset_directory
-                        directory = asset_directory(scratch_dir, platform, platform_video_id)
-                        if progress:
-                            progress("speech_and_frames")
-                        # Join the speech thread before unlinking its audio, even when FFmpeg fails.
-                        frames_task = asyncio.create_task(sample_video(file_path, directory, duration, checkpoint))
-                        try:
-                            result = await asyncio.to_thread(transcriber.transcribe, audio_path)
-                            sampled = await frames_task
-                        finally:
-                            if not frames_task.done():
-                                frames_task.cancel()
-                            await asyncio.gather(frames_task, return_exceptions=True)
-                    else:
-                        result = await asyncio.to_thread(transcriber.transcribe, audio_path)
-                    if detect_music:
-                        if progress:
-                            progress("music")
-                        screened, audio_profile = await asyncio.to_thread(
-                            soundtrack.analyze_track, audio_path, result.segments if result else ())
-                finally:
-                    audio_path.unlink(missing_ok=True)
+            from .visual import asset_directory
+            directory = asset_directory(scratch_dir, platform, platform_video_id) if visual else None
+            with timed("材料准备合计"):
+                cues, result, screened, audio_profile, sampled = await _prepare_tracks(
+                    file_path, audio_path, media_info, transcriber, use_subtitles, detect_music,
+                    directory, checkpoint, progress)
             if checkpoint:
                 await checkpoint()
             if result and result.model_version != asr_model:
@@ -260,6 +340,7 @@ async def analyze_media(
             speech = raw if screened is None else screened
             rows = (subtitle_track.combine(cues, speech, duration_ms) if cues else [
                 subtitle_track.Cue(x.start_ms,x.end_ms,x.text,"asr") for x in speech])
+            emit("status", f"字幕合并完成，共 {len(rows)} 段")
         except Exception as exc:
             if isinstance(exc, (TaskPaused, TaskCancelled)):
                 raise
@@ -323,5 +404,5 @@ async def analyze_local_file(
         platform_video_id=content_sha,
         author_platform_id="local-file-no-platform-author",
         title=path.name, source_url=f"local://sha256/{content_sha}",
-        transcriber=transcriber, generator=generator, provenance=provenance,
+        transcriber=transcriber, generator=generator, provenance=provenance, verified_hash=content_sha,
     )

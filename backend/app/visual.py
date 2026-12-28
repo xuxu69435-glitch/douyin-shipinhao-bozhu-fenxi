@@ -10,6 +10,7 @@ from sqlalchemy import select
 from .media import media_executable, subprocess_options, probe_media, download_media_candidates, download_verified_media
 from .models import VideoRecord, VisualMaterial
 from .insights import insight_policy
+from .live_progress import emit, timed
 
 
 def jpeg_asset(source, directory, timestamp=None):
@@ -41,7 +42,8 @@ async def analyze_visual(*, factory, scratch_dir, platform, platform_video_id, a
                          title, source_url, generator, file_path=None, image_urls=(), provenance="real_model",
                          transcript_segments=(), source_transcript_version=None, reused_transcript=False,
                          checkpoint=None, local_caption="", progress=None, fresh_id="",
-                         analysis_version=None, media_hash=None, duration=None, sampled=None, audio_profile=None):
+                         analysis_version=None, media_hash=None, duration=None, sampled=None, audio_profile=None,
+                         low_memory=False):
     from .pipeline import run_analysis, version_key, analysis_key, cached_result
     from .evidence import segments_for_version
     from .frame_sampling import sample_video, POLICY_VERSION
@@ -60,6 +62,7 @@ async def analyze_visual(*, factory, scratch_dir, platform, platform_video_id, a
     coverage_path = directory / f"{material_version}-coverage.json"
     coverage = {}
     if existing and coverage_path.is_file():
+        emit("status", "正在核对已保存的画面")
         from .evidence import verify_material
         for item in existing:
             verify_material(item)
@@ -77,11 +80,17 @@ async def analyze_visual(*, factory, scratch_dir, platform, platform_video_id, a
         if file_path:
             if progress:
                 progress("sample_frames")
-            frames, coverage = sampled or await sample_video(file_path, directory, duration, checkpoint)
+            if not sampled:
+                emit("status", "正在提取关键帧和连续画面")
+                with timed("提取画面"):
+                    sampled = await sample_video(file_path, directory, duration, checkpoint,
+                                                 low_memory=low_memory)
+            frames, coverage = sampled
             items.extend(frames)
             coverage_path.write_text(json.dumps(coverage, ensure_ascii=False), encoding="utf8")
         else:
             for index, urls in enumerate(image_urls[:12]):
+                emit("status", f"正在准备第 {index + 1}/{len(image_urls[:12])} 张图片")
                 if checkpoint:
                     await checkpoint()
                 raw = directory / "download.part"

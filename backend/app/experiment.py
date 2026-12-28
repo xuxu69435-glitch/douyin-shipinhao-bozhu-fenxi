@@ -12,7 +12,6 @@ import re
 import time
 from tempfile import TemporaryDirectory
 
-import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -25,7 +24,7 @@ from .models import Experiment, TaskRecord, TaskVideoRecord, VideoAnalysis, Vide
 from .pipeline import sha256_file
 from .schemas import HealthView
 from .platform_links import parse_platform_input
-from .transcription import FasterWhisperTranscriber
+from .resources import configured_transcriber
 from .worker import PrerequisiteMissing, TaskCancelled, TaskPaused
 
 ARMS = {"A":"原始语音转写", "F":"音乐筛选后转写", "M":"筛选后转写＋原片画面"}
@@ -143,9 +142,9 @@ async def ask(generator, parts):
     if hasattr(generator, "_send"):
         response = await generator._send(PROMPT,parts)
         return response["text"],response.get("usage",{})
-    async with httpx.AsyncClient(timeout=120,follow_redirects=False) as client:
+    async with generator._client(120) as client:
         response = await client.post(generator.base_url+"/chat/completions",
-            headers={"Authorization":f"Bearer {generator.api_key}"},
+            headers=generator.request_headers,
             json={"model":generator.model,"messages":[{"role":"system","content":PROMPT},
                   {"role":"user","content":parts}],"max_tokens":256,"response_format":{"type":"json_object"}})
         response.raise_for_status()
@@ -208,7 +207,7 @@ async def run_experiment(task_id, control, factory, data_dir, config):
     generator = make_generator(config,data_dir)
     if not generator.supports_visual:
         raise PrerequisiteMissing("EXPERIMENT_MODEL","对照实验需要支持画面的模型。")
-    transcriber = FasterWhisperTranscriber(config.whisper_model)
+    transcriber = configured_transcriber(config)
     with factory() as db:
         doc = db.get(Experiment,task_id).payload
     settings = dict(model=generator.model,provider=config.model_provider,asr=transcriber.model_version,
