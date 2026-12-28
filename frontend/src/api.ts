@@ -292,6 +292,8 @@ export async function selectLocalVideo(): Promise<string | null> {
 export type RuntimeSettingsView = {
   model_provider: 'api' | 'chatgpt' | 'codex' | 'local'; CHATGPT_MODEL: string;
   LOCAL_BASE_URL: string; LOCAL_MODEL: string; LOCAL_VISION: boolean;
+  asr_mode: 'follow' | 'custom' | 'local'; ASR_BASE_URL: string; ASR_MODEL: string;
+  asr_api_key_configured: boolean;
   performance_mode: 'auto' | 'standard' | 'low_memory'; auto_low_memory: boolean;
   CODEX_MODEL: string; CODEX_REASONING_EFFORT: 'provider_default' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   OPENAI_BASE_URL: string; OPENAI_MODEL: string; api_key_configured: boolean;

@@ -20,6 +20,7 @@ from .links import ParsedLink, resolve_short_link
 from .media import download_verified_media, download_media_candidates
 from .models import CreatorProfile, TaskRecord, TaskVideoRecord, VideoRecord
 from .pipeline import analyze_media, sha256_file
+from .api_transcription import ApiTranscriptionError
 from .reporting import build_creator_report
 from .resources import configured_transcriber
 from .live_progress import bind_video, emit, timed
@@ -208,6 +209,9 @@ class LiveTaskProcessor:
                 # User pauses/cancels propagate; do not convert them to an item failure.
                 if isinstance(exc, (TaskPaused, TaskCancelled, asyncio.CancelledError)):
                     raise
+                if isinstance(exc, ApiTranscriptionError):
+                    self.stage(task_id, assoc_id, "transcription", "blocked", exc)
+                    raise PrerequisiteMissing("ASR_API_ERROR", str(exc)) from None
                 if not collecting and getattr(exc, "code", None) == "network_error":
                     self.stage(task_id, assoc_id, "model_analysis", "blocked", exc)
                     raise PrerequisiteMissing("MODEL_NETWORK_ERROR",

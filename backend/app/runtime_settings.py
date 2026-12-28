@@ -6,20 +6,26 @@ import json
 import os
 import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
+_KEY_FIELDS = {"OPENAI_API_KEY", "ASR_API_KEY"}
 
 
 class ApiAddressChanged(ValueError):
     """The stored API key cannot be transferred to a different provider."""
 
 
+class AsrAddressChanged(ApiAddressChanged):
+    """The independent transcription credential is bound to its saved endpoint."""
+
+
 class RuntimeSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", protected_namespaces=())
+    model_config = ConfigDict(extra="forbid", protected_namespaces=(), hide_input_in_errors=True)
     OPENAI_BASE_URL: str = Field(default="", max_length=2048)
     OPENAI_MODEL: str = Field(default="", max_length=200)
     OPENAI_API_KEY: SecretStr | None = None
@@ -39,6 +45,10 @@ class RuntimeSettings(BaseModel):
     cookie_file: str = Field(default="", max_length=2048)
     whisper_model: str = Field(default="small", min_length=1, max_length=2048)
     performance_mode: Literal["auto", "standard", "low_memory"] = "auto"
+    asr_mode: Literal["follow", "custom", "local"] = "follow"
+    ASR_MODEL: str = Field(default="", max_length=200)
+    ASR_BASE_URL: str = Field(default="", max_length=2048)
+    ASR_API_KEY: SecretStr | None = None
 
     @field_validator("LOCAL_BASE_URL")
     @classmethod
@@ -58,22 +68,30 @@ class RuntimeSettings(BaseModel):
         from .wxchannels_collector import validate_service_url
         return validate_service_url(value)
 
-    @field_validator("OPENAI_BASE_URL")
+    @field_validator("OPENAI_BASE_URL", "ASR_BASE_URL")
     @classmethod
-    def validate_base_url(cls, value: str):
+    def validate_base_url(cls, value: str, info):
         value = value.strip().rstrip("/")
         if not value:
             return value
-        parsed = urlsplit(value)
-        if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
+        try:
+            parsed = urlsplit(value)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("API 基础地址格式无效") from None
+        if (not parsed.hostname or port == 0 or parsed.username is not None or parsed.password is not None
+                or re.search(r"[\s\\?#\x00-\x1f\x7f]", value)
                 or (parsed.scheme != "https" and not
                     (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}))):
             raise ValueError("API 地址须为 HTTPS 或本机 HTTP，不包含密钥、查询参数或片段")
+        if info.field_name == "ASR_BASE_URL" and parsed.path.endswith(("/audio/transcriptions", "/models")):
+            raise ValueError("请填写语音服务的基础地址，不含接口路径")
         if parsed.path.endswith("/chat/completions"):
             raise ValueError("请填写基础地址（通常以 /v1 结尾），不要包含 /chat/completions")
         return value
 
-    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "CODEX_MODEL", "LOCAL_MODEL", "cookie_file", "whisper_model")
+    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "CODEX_MODEL", "LOCAL_MODEL", "ASR_MODEL",
+                     "cookie_file", "whisper_model")
     @classmethod
     def strip_value(cls, value: str, info):
         value = value.strip()
@@ -81,16 +99,17 @@ class RuntimeSettings(BaseModel):
             raise ValueError("语音模型名称或目录不能为空")
         return value
 
-    @field_validator("OPENAI_API_KEY")
+    @field_validator("OPENAI_API_KEY", "ASR_API_KEY")
     @classmethod
     def strip_key(cls, value):
         return SecretStr(value.get_secret_value().strip()) if value is not None else None
 
     def public_view(self, data_dir: Path):
         from .resources import low_memory_enabled
-        return {**self.model_dump(exclude={"OPENAI_API_KEY"}),
+        return {**self.model_dump(exclude=_KEY_FIELDS),
                 "auto_low_memory": low_memory_enabled("auto"),
                 "api_key_configured": bool(self.OPENAI_API_KEY and self.OPENAI_API_KEY.get_secret_value()),
+                "asr_api_key_configured": bool(self.ASR_API_KEY and self.ASR_API_KEY.get_secret_value()),
                 "data_dir": str(data_dir), "api_key_encrypted": os.name == "nt"}
 
 
@@ -120,63 +139,133 @@ def _crypt_key(value: bytes, decrypt=False) -> bytes:
         kernel32.LocalFree(ctypes.cast(destination.data, ctypes.c_void_p))
 
 
-def load_runtime_settings(data_dir: Path, *, include_api_key: bool | None = None) -> RuntimeSettings:
+class _Credential(NamedTuple):
+    field: str
+    address: str
+    protected: str
+    present: str
+    changed: type[ApiAddressChanged]
+
+    def configured(self, saved):
+        if self.present in saved:
+            return bool(saved[self.present])
+        return bool(saved.get(self.protected) or saved.get(self.field))
+
+    def restore(self, values, enabled):
+        present = enabled and self.configured(values)
+        values.pop(self.present, None)
+        encrypted = values.pop(self.protected, None)
+        if not present:
+            values.pop(self.field, None)
+        elif encrypted is not None:
+            if os.name != "nt":
+                raise ValueError("此配置中的密钥绑定于 Windows 用户，请重新配置")
+            values[self.field] = _crypt_key(base64.b64decode(encrypted, validate=True), decrypt=True).decode("utf8")
+
+    def store(self, values, saved, secret, preserve):
+        if preserve:
+            present = self.configured(saved)
+            if present and values[self.address] != saved.get(self.address, "").strip().rstrip("/"):
+                raise self.changed
+            if present:
+                for field in (self.protected, self.field):
+                    if field in saved:
+                        values[field] = saved[field]
+            values[self.present] = present
+            return
+        key = secret.get_secret_value() if secret else ""
+        values[self.present] = bool(key)
+        if key:
+            if os.name == "nt":
+                values[self.protected] = base64.b64encode(_crypt_key(key.encode("utf8"))).decode("ascii")
+            else:
+                values[self.field] = key
+
+
+_MODEL_KEY = _Credential("OPENAI_API_KEY", "OPENAI_BASE_URL", "protected_api_key", "api_key_present", ApiAddressChanged)
+_ASR_KEY = _Credential("ASR_API_KEY", "ASR_BASE_URL", "protected_asr_api_key", "asr_api_key_present", AsrAddressChanged)
+
+
+def load_runtime_settings(data_dir: Path, *, include_api_key: bool | None = None,
+                          include_asr_key: bool = True, asr_only: bool = False) -> RuntimeSettings:
+    """By default load the selected credentials. Explicit False skips both, True is for API discovery."""
     values = {
         "enable_live": os.getenv("ANALYST_ENABLE_LIVE") == "1",
         "cookie_file": os.getenv("ANALYST_DOUYIN_COOKIE_FILE", ""),
     }
     path = data_dir / "model-settings.json"
-    encrypted = None
-    if path.exists():
-        saved = json.loads(path.read_text(encoding="utf8"))
-        saved.pop("api_key_present", None)
-        encrypted = saved.pop("protected_api_key", None)
-        values.update(saved)
+    from_file = path.exists()
+    if from_file:
+        values.update(json.loads(path.read_text(encoding="utf8")))
+        # Never opt an existing installation into transmitting audio after an upgrade.
+        values.setdefault("asr_mode", "local")
     else:
         values.update(
             model_provider=os.getenv("ANALYST_MODEL_PROVIDER", "api"),
             performance_mode=os.getenv("ANALYST_PERFORMANCE_MODE", "auto"),
             whisper_model=os.getenv("WHISPER_MODEL", "small"),
+            asr_mode=os.getenv("ASR_MODE", "follow"),
+            ASR_MODEL=os.getenv("ASR_MODEL", ""),
         )
+        if values["asr_mode"] == "custom":
+            values["ASR_BASE_URL"] = os.getenv("ASR_BASE_URL", "")
         if values["model_provider"] == "local":
             values.update(LOCAL_BASE_URL=os.getenv("LOCAL_BASE_URL", DEFAULT_LOCAL_BASE_URL),
                           LOCAL_MODEL=os.getenv("LOCAL_MODEL", ""), LOCAL_VISION=os.getenv("LOCAL_VISION", "0"))
         elif values["model_provider"] == "api":
             values.update(OPENAI_BASE_URL=os.getenv("OPENAI_BASE_URL", ""), OPENAI_MODEL=os.getenv("OPENAI_MODEL", ""))
-            if include_api_key is not False:
-                values["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY", "")
-    use_key = include_api_key if include_api_key is not None else values.get("model_provider", "api") == "api"
-    if not use_key:
-        values["OPENAI_API_KEY"] = None
-    elif encrypted is not None:
-        if os.name != "nt":
-            raise ValueError("此配置中的密钥绑定于 Windows 用户，请重新配置")
-        values["OPENAI_API_KEY"] = _crypt_key(base64.b64decode(encrypted), decrypt=True).decode("utf8")
+    use_key = values.get("model_provider", "api") == "api" and (not asr_only or values["asr_mode"] == "follow")
+    use_asr_key = values["asr_mode"] == "custom" and include_asr_key
+    if include_api_key is not None:
+        use_key, use_asr_key = include_api_key, False
+    if from_file:
+        _MODEL_KEY.restore(values, use_key)
+        _ASR_KEY.restore(values, use_asr_key)
+    else:
+        if use_key and values["model_provider"] == "api":
+            values["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY")
+        if use_asr_key:
+            values["ASR_API_KEY"] = os.getenv("ASR_API_KEY")
     return RuntimeSettings.model_validate(values)
 
 
-def save_runtime_settings(data_dir: Path, settings: RuntimeSettings, *, preserve_key=False):
-    data_dir.mkdir(parents=True, exist_ok=True)
-    values = settings.model_dump(exclude={"OPENAI_API_KEY"})
-    key = settings.OPENAI_API_KEY.get_secret_value() if settings.OPENAI_API_KEY else ""
+def public_runtime_settings(data_dir: Path):
+    view = load_runtime_settings(data_dir, include_api_key=False).public_view(data_dir)
     path = data_dir / "model-settings.json"
-    if preserve_key and path.exists():
+    if path.exists():
         saved = json.loads(path.read_text(encoding="utf8"))
-        present = saved.get("api_key_present", bool(saved.get("protected_api_key") or saved.get("OPENAI_API_KEY")))
-        if present and settings.OPENAI_BASE_URL != saved.get("OPENAI_BASE_URL", "").strip().rstrip("/"):
-            raise ApiAddressChanged
-        for field in ("protected_api_key", "OPENAI_API_KEY"):
+        view["api_key_configured"] = _MODEL_KEY.configured(saved)
+        view["asr_api_key_configured"] = _ASR_KEY.configured(saved)
+    return view
+
+
+def save_runtime_settings(data_dir: Path, settings: RuntimeSettings, *, preserve_key=False, preserve_asr_key=None):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    values = settings.model_dump(exclude=_KEY_FIELDS)
+    path = data_dir / "model-settings.json"
+    saved = {}
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf8"))
+        saved.setdefault("asr_mode", "local")
+        # Old clients omit the speech settings. Preserve them and any other omitted fields.
+        for field in values.keys() - settings.model_fields_set:
             if field in saved:
                 values[field] = saved[field]
-        values["api_key_present"] = present
-    elif os.name == "nt":
-        values["protected_api_key"] = base64.b64encode(_crypt_key(key.encode("utf8"))).decode("ascii")
-    else:
-        values["OPENAI_API_KEY"] = key
-    if not preserve_key or not path.exists():
-        values["api_key_present"] = bool(key)
-    temporary = path.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf8") as stream:
-        os.chmod(temporary, 0o600)
-        json.dump(values, stream, ensure_ascii=False, indent=2)
-    temporary.replace(path)
+        values = RuntimeSettings.model_validate(values).model_dump(exclude=_KEY_FIELDS)
+    if preserve_asr_key is None:
+        preserve_asr_key = settings.ASR_API_KEY is None
+    if settings.ASR_API_KEY and not values["ASR_BASE_URL"]:
+        raise ValueError("请先填写语音服务地址")
+    _MODEL_KEY.store(values, saved, settings.OPENAI_API_KEY, preserve_key)
+    _ASR_KEY.store(values, saved, settings.ASR_API_KEY, preserve_asr_key)
+    # Create a private file before writing any secret. Replace only after both address checks.
+    temporary = NamedTemporaryFile(mode="w", dir=data_dir, prefix=".settings-", suffix=".tmp",
+                                  encoding="utf8", delete=False)
+    try:
+        with temporary:
+            if os.name != "nt":
+                os.chmod(temporary.name, 0o600)
+            json.dump(values, temporary, ensure_ascii=False, indent=2)
+        Path(temporary.name).replace(path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)

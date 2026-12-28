@@ -28,6 +28,8 @@ from app.worker import SingleWorker, apply_action
 
 async def run(args):
     configuration = load_runtime_settings(args.config_dir, include_api_key=False)
+    # This isolated plan-only acceptance script must never invoke a configured speech service.
+    configuration.asr_mode = "local"
     if configuration.model_provider != "chatgpt" or not configuration.CHATGPT_MODEL:
         raise ValueError("此验收入口只使用已配置的 ChatGPT 套餐模型，请先在软件设置中选择并授权")
     if not configuration.enable_live or configuration.collector_provider != "browser":

@@ -277,7 +277,7 @@ def test_import_to_verified_report_observes_model_draft_while_running(tmp_path, 
     app = create_app(tmp_path / "app", token)
     with TestClient(app, headers={"X-Analyst-Token": token}) as client:
         saved = client.post("/api/settings", json=dict(model_provider="local", LOCAL_MODEL="test_fixture",
-                                                       performance_mode="low_memory"))
+                                                       performance_mode="low_memory", asr_mode="local"))
         assert saved.status_code == 200
         task = client.post("/api/local-videos", json={"path": str(path)}).json()
         url = "/api/tasks/" + task["id"]

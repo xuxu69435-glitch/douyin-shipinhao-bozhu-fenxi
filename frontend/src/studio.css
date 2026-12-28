@@ -214,6 +214,13 @@
 .api-catalog-fields { display: grid; grid-template-columns: minmax(130px, 2fr) minmax(0, 3fr); gap: 12px; }
 .api-catalog .muted { margin: 7px 0 0; }
 .api-catalog code { font-size: 12px; }
+.asr-note { margin: 0; align-self: center; }
+.asr-destination { background: var(--soft); border-radius: 6px; padding: 11px 13px; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.asr-destination span { margin-left: 10px; color: var(--accent-hover); }
+.asr-destination p, .asr-probe span { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.asr-advanced { font-size: 13px; }
+.asr-advanced label { margin-top: 10px; }
+.asr-probe { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
 @media (max-width: 1000px) { .api-catalog-fields { grid-template-columns: minmax(0, 1fr); } }
 .collector-settings + .collector-settings, .runtime-checks + .runtime-checks { border-top: 1px solid var(--line); padding-top: 13px; }
 .collector-settings > summary { font-size: 14px; font-weight: 650; }

@@ -26,7 +26,8 @@ from .schemas import CreateTask, LocalImport, HealthView, TaskView, VideoView, S
 from .worker import Processor, SingleWorker, apply_action, missing_collector, PrerequisiteMissing
 from .evidence import segments_for_version, subtitles_text, assert_analysis_integrity, assert_report_integrity
 from .reporting import build_creator_report, export_report_markdown, ReportNotReady
-from .runtime_settings import ApiAddressChanged, RuntimeSettings, load_runtime_settings, save_runtime_settings
+from .runtime_settings import (ApiAddressChanged, AsrAddressChanged, RuntimeSettings, load_runtime_settings,
+                               public_runtime_settings, save_runtime_settings)
 import json
 from .chatgpt_plan import ChatGPTPlanBridge, ChatGPTPlanError, make_generator
 
@@ -41,10 +42,10 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             from .job_processor import build_opt_in_live_processor
             from .local_processor import run_local_task
             try:
-                configuration = load_runtime_settings(data_dir)
                 with factory() as session:
                     record = session.get(TaskRecord, task_id)
                     kind, platform = record.source_kind, record.platform
+                configuration = load_runtime_settings(data_dir, include_asr_key=kind != "review")
                 if kind == "experiment":
                     from .experiment import run_experiment
                     await run_experiment(task_id, control, factory, data_dir, configuration)
@@ -167,23 +168,20 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
 
     @app.exception_handler(RequestValidationError)
     async def sanitized_settings_error(request, exc):
-        if request.url.path.rstrip("/") in {"/api/settings", "/api/settings/models"}:
+        if request.url.path.rstrip("/") in {"/api/settings", "/api/settings/models", "/api/settings/asr-test"}:
             # Invalid addresses and unexpected fields can contain pasted credentials.
             local_url = any("LOCAL_BASE_URL" in error["loc"] for error in exc.errors())
             detail = ("请填写本机服务的基础地址，如 http://127.0.0.1:11434/v1，不能包含密钥或参数。"
                       if local_url else "配置格式无效，请检查服务地址、模型名称和选项。")
+            if any("ASR_BASE_URL" in error["loc"] for error in exc.errors()):
+                detail = "请填写 HTTPS 或本机 HTTP 语音服务基础地址，不含密钥、参数或 /audio/transcriptions。"
             return JSONResponse(status_code=422, content={"detail": detail})
         return await request_validation_exception_handler(request, exc)
 
     @api.get("/settings")
     def get_settings():
         try:
-            view = load_runtime_settings(data_dir, include_api_key=False).public_view(data_dir)
-            path = data_dir / "model-settings.json"
-            if path.exists():
-                saved = json.loads(path.read_text(encoding="utf8"))
-                view["api_key_configured"] = saved.get("api_key_present", bool(saved.get("protected_api_key") or saved.get("OPENAI_API_KEY")))
-            return view
+            return public_runtime_settings(data_dir)
         except (ValueError, OSError):
             raise HTTPException(409, "本机配置无法读取，请检查应用数据目录或重新配置")
 
@@ -192,9 +190,14 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
         if any_running() or browser_login.active() or yuanbao_login.active():
             raise HTTPException(409, "请先暂停或完成正在执行的任务，再修改配置")
         try:
-            save_runtime_settings(data_dir, body, preserve_key=body.OPENAI_API_KEY is None)
+            save_runtime_settings(data_dir, body, preserve_key=body.OPENAI_API_KEY is None,
+                                  preserve_asr_key=body.ASR_API_KEY is None)
+        except AsrAddressChanged:
+            raise HTTPException(409, "语音服务地址已更改，请输入该地址的语音密钥，或清除旧语音密钥后再保存") from None
         except ApiAddressChanged:
             raise HTTPException(409, "API 地址已更改，请输入新地址对应的密钥，或明确清除旧密钥后再保存") from None
+        except ValueError:
+            raise HTTPException(422, "请检查模型和语音服务配置") from None
         except OSError:
             raise HTTPException(500, "无法保存本机配置")
         return get_settings()
@@ -265,7 +268,7 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
         import httpx
         from .insights import anchor_insight
         try:
-            configuration = load_runtime_settings(data_dir)
+            configuration = load_runtime_settings(data_dir, include_asr_key=False)
         except (ValueError, OSError):
             raise HTTPException(409, "本机配置无法读取，请检查应用数据目录或重新配置") from None
         try:

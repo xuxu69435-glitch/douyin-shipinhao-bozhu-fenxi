@@ -40,6 +40,7 @@ try {
       settings: { model_provider: 'chatgpt', CHATGPT_MODEL: 'fixture-legacy', CODEX_MODEL: '', CODEX_REASONING_EFFORT: 'provider_default',
         OPENAI_BASE_URL: 'https://example.invalid/v1', OPENAI_MODEL: 'fixture-api', api_key_configured: true,
         LOCAL_BASE_URL: 'http://127.0.0.1:11434/v1', LOCAL_MODEL: '', LOCAL_VISION: false,
+        asr_mode: linux ? 'local' : 'follow', ASR_BASE_URL: '', ASR_MODEL: '', asr_api_key_configured: false,
         performance_mode: 'auto', auto_low_memory: linux,
         api_key_encrypted: true, enable_live: false, collector_provider: 'browser', browser_background: true,
         cookie_file: '', whisper_model: 'small', data_dir: 'test_fixture' },
@@ -52,6 +53,8 @@ try {
       if (path === '/api/tasks') return [];
       if (path === '/api/settings' && method === 'POST') {
         fixture.settings = { ...fixture.settings, ...body };
+        if (body.ASR_API_KEY !== null) fixture.settings.asr_api_key_configured = !!body.ASR_API_KEY;
+        delete fixture.settings.ASR_API_KEY;
         delete fixture.settings.OPENAI_API_KEY;
         return fixture.settings;
       }
@@ -91,6 +94,10 @@ try {
         ];
       }
       if (path === '/api/settings/test') return { message: 'test_fixture: validation passed' };
+      if (path === '/api/settings/asr-test') {
+        if (fixture.asrFail) throw new Error('HTTP 400: test_fixture 转写接口不可用');
+        return { message: 'test_fixture 转写接口测试成功' };
+      }
       throw new Error('Unexpected synthetic route: ' + path);
     } };
   });
@@ -99,6 +106,13 @@ try {
   await page.getByRole('button', { name: /ChatGPT 应用授权/ }).waitFor();
   assert.equal(await page.getByRole('button', { name: /ChatGPT 应用授权/ }).getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByLabel('套餐模型').inputValue(), 'fixture-legacy');
+  const asr = page.getByLabel('语音识别方式');
+  const probe = page.getByRole('button', {name:'保存并测试语音识别'});
+  const destination = page.locator('.asr-destination');
+  const lastSaved = () => page.evaluate(() => window.modelSettingsFixture.calls.filter(c=>c.path==='/api/settings'&&c.method==='POST').at(-1).body);
+  assert.equal(await asr.inputValue(),'follow');
+  assert.equal(await probe.count(),0);
+  await page.getByText(/当前套餐授权不提供音频转写接口/).waitFor();
   await page.getByRole('button', { name: /ChatGPT \/ Codex 设备码登录/ }).click();
   await page.getByRole('button', { name: '获取登录验证码' }).click();
   await page.getByText('TEST-1234', { exact: true }).waitFor();
@@ -123,6 +137,8 @@ try {
   assert.equal(saved.model_provider, 'codex');
   assert.equal(saved.CODEX_MODEL, 'fixture-codex');
   assert.equal(saved.CODEX_REASONING_EFFORT, 'high');
+  assert.equal(saved.asr_mode, 'follow');
+  assert.equal(await probe.count(),0);
   assert.equal(saved.CHATGPT_MODEL, 'fixture-legacy');
   assert.deepEqual(await page.evaluate(() => window.modelSettingsFixture.calls.filter(c=>c.path==='/api/codex/catalog').map(c=>c.method)), ['GET','POST']);
   await page.getByText('目录版本 0.200.0').waitFor();
@@ -177,6 +193,7 @@ try {
   await page.getByText(/服务商返回 2 个模型/).waitFor();
   assert.equal(await apiCount(),1);
   assert.equal(await picker.inputValue(),'fixture-api');
+  assert.match(await destination.innerText(), /example.invalid.*fixture-api/);
   await page.getByRole('searchbox',{name:'搜索模型'}).fill('disco');
   assert.equal(await picker.locator('option:not([disabled])').count(),1);
   await picker.selectOption('fixture-discovered-api');
@@ -226,6 +243,20 @@ try {
   await page.getByRole('button',{name:'保存配置',exact:true}).click();
   await page.waitForFunction(()=>window.modelSettingsFixture.settings.OPENAI_MODEL==='new-provider');
   await page.getByText(/服务商返回 1 个模型/).waitFor();
+  assert.match(await destination.innerText(), /next.example.invalid.*new-provider/);
+  await page.getByText('高级设置 · 单独指定转写模型').click();
+  await page.getByPlaceholder('留空时跟随分析模型').fill('fixture-transcriber');
+  assert.match(await destination.innerText(), /next.example.invalid.*fixture-transcriber/);
+  await probe.click();
+  await page.getByText('test_fixture 转写接口测试成功').waitFor();
+  const override = await lastSaved();
+  assert.equal(override.ASR_MODEL, 'fixture-transcriber');
+  assert.equal(override.OPENAI_MODEL, 'new-provider');
+  assert.equal(override.ASR_API_KEY, null);
+  assert.equal(override.asr_mode, 'follow');
+  assert.equal('asr_api_key_configured' in override, false);
+  assert.deepEqual(await page.evaluate(()=>window.modelSettingsFixture.calls.filter(c=>c.path==='/api/settings/asr-test')),
+    [{path:'/api/settings/asr-test',method:'POST',body:null}]);
   await page.getByRole('checkbox',{name:'清除已保存的密钥'}).check();
   assert.equal(await picker.count(),0);
   await page.getByRole('button', {name:/本地模型/}).click();
@@ -238,6 +269,47 @@ try {
   const localRead = await page.evaluate(() => window.modelSettingsFixture.calls.filter(c=>c.path==='/api/settings/models').at(-1).body);
   assert.deepEqual(localRead, {model_provider:'local', LOCAL_BASE_URL:'http://127.0.0.1:1234/v1'});
   await page.getByLabel(/发送给本地模型的材料/).selectOption('vision');
+  assert.match(await destination.innerText(), /127\.0\.0\.1:1234.*test_fixture-local/);
+  await asr.selectOption('custom');
+  const asrBase = page.getByLabel(/ASR_BASE_URL/);
+  const asrKey = page.getByLabel(/ASR_API_KEY/);
+  await asrBase.fill('https://speech.example.invalid/v1');
+  await asrKey.fill('test_fixture_speech');
+  await page.getByLabel(/ASR_MODEL/).fill('fixture-independent');
+  await probe.click();
+  await page.waitForFunction(()=>window.modelSettingsFixture.settings.asr_api_key_configured);
+  const independent = await lastSaved();
+  assert.equal(independent.ASR_BASE_URL, 'https://speech.example.invalid/v1');
+  assert.equal(independent.ASR_MODEL, 'fixture-independent');
+  assert.equal(independent.ASR_API_KEY, 'test_fixture_speech');
+  assert.equal(independent.OPENAI_API_KEY, null);
+  assert.equal(await asrKey.inputValue(), '');
+  await page.screenshot({path:resolve(output, 'asr-service.png'), fullPage:true});
+  await asrKey.fill('test_fixture_unsaved');
+  await asrBase.fill('http://localhost:8181/v1');
+  assert.equal(await asrKey.inputValue(), '');
+  await page.getByText(/转写地址已更改/).waitFor();
+  assert.equal(await probe.isDisabled(), true);
+  assert.equal(await page.getByRole('button',{name:'保存配置',exact:true}).isDisabled(),true);
+  await page.getByRole('checkbox',{name:'清除已保存的转写密钥'}).check();
+  await page.evaluate(()=>{window.modelSettingsFixture.asrFail=true;});
+  await probe.click();
+  await page.getByText(/test_fixture 转写接口不可用/).waitFor();
+  assert.equal((await lastSaved()).ASR_API_KEY,'');
+  await page.evaluate(()=>{window.modelSettingsFixture.asrFail=false;});
+  await asrBase.fill('https://unsaved.example.invalid/v1');
+  await asrKey.fill('test_fixture_discarded');
+  await asr.selectOption('follow');
+  assert.match(await destination.innerText(), /127\.0\.0\.1:1234.*test_fixture-local/);
+  await probe.click();
+  await page.getByText('test_fixture 转写接口测试成功').waitFor();
+  const linked = await lastSaved();
+  assert.equal(linked.ASR_MODEL,'');
+  assert.equal(linked.ASR_API_KEY,null);
+  assert.equal(linked.ASR_BASE_URL,'http://localhost:8181/v1');
+  assert.equal(await keyBox.count(),0);
+  await asr.selectOption('local');
+  assert.equal(await probe.count(),0);
   const mode = page.getByLabel(/分析资源模式/);
   const speech = page.getByLabel(/本地语音识别模型/);
   await speech.fill('base');
@@ -253,6 +325,7 @@ try {
   assert.equal(localSave.LOCAL_MODEL,'test_fixture-local');
   assert.equal(localSave.LOCAL_VISION,true);
   assert.equal(localSave.performance_mode,'low_memory');
+  assert.equal(localSave.asr_mode,'local');
   assert.equal(localSave.whisper_model,'base');
   assert.equal('auto_low_memory' in localSave,false);
   await page.screenshot({path:resolve(output,'local-model.png'), fullPage:true});
@@ -264,6 +337,7 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}/?platform=linux`);
   await page.getByRole('button', { name: '模型与数据设置', exact: true }).click();
   await page.getByText(/Linux 支持本地模型/).waitFor();
+  assert.equal(await asr.inputValue(),'local');
   assert.equal(await page.getByRole('group',{name:'模型接入方式'}).getByRole('button').count(),2);
   assert.equal(await page.getByRole('button',{name:'保存配置',exact:true}).isDisabled(),true);
   assert.equal(await page.locator('.settings-page').getByText(/Edge|元宝|ChatGPT/).count(),0);
@@ -275,7 +349,8 @@ try {
   assert.deepEqual(errors, []);
   const result = { version, provenance: 'test_fixture', viewport: '1280x850 and 920x640',
     local_discovery_no_credentials:true, local_vision_saved:true, low_memory_preserves_speech_model:true,
-    linux_settings_simulated:true,
+    linux_settings_simulated:true, asr_follows_api_or_local:true, asr_model_override:true,
+    asr_custom_key_isolation:true, asr_probe_error_visible:true, asr_legacy_local_preserved:true,
     api_auto_list:true, api_random_new_model:true, api_filter_select_save:true, api_stale_response_ignored:true,
     api_new_address_requires_key:true, api_manual_id_fallback:true, api_clear_key_resets_list:true,
     periodic_refresh:true, reconnect_refresh:true, stale_account_response_ignored:true,

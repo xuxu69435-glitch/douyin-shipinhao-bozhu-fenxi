@@ -21,7 +21,8 @@ from .chatgpt_plan import make_generator
 from .evidence import segments_for_version, verify_material
 from .media import extract_audio
 from .models import Experiment, TaskRecord, TaskVideoRecord, VideoAnalysis, VideoRecord
-from .pipeline import sha256_file
+from .api_transcription import ApiTranscriber
+from .pipeline import checked_audio_job, sha256_file
 from .schemas import HealthView
 from .platform_links import parse_platform_input
 from .resources import configured_transcriber
@@ -190,14 +191,15 @@ def load_source(factory, sample):
         return Path(v.media_path),pics, [x.start_ms for x in frames]
 
 
-def prepare(factory, scratch, sample, transcriber):
+def prepare(factory, scratch, sample, transcriber, before_upload=None):
     path, pictures, times = load_source(factory, sample)
     scratch.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(dir=scratch) as tmp:
         audio = Path(tmp)/"mono.wav"
         raw = ()
         if extract_audio(path,audio):
-            raw = transcriber.transcribe(audio).segments
+            options = {"checkpoint": before_upload} if isinstance(transcriber, ApiTranscriber) else {}
+            raw = transcriber.transcribe(audio, **options).segments
             filtered,profile = soundtrack.analyze_track(audio,raw)
         else:
             filtered,profile = soundtrack.classify([],0,())
@@ -234,7 +236,9 @@ async def run_experiment(task_id, control, factory, data_dir, config):
             continue
         try:
             save("audio")
-            lines,pics,times,profile = await asyncio.to_thread(prepare,factory,data_dir/"scratch",sample,transcriber)
+            lines,pics,times,profile = await checked_audio_job(
+                lambda check: prepare(factory, data_dir/"scratch", sample, transcriber, check),
+                control.checkpoint)
             signature = hashlib.sha256(json.dumps(lines,ensure_ascii=False).encode()).hexdigest()
             if row.setdefault("text_hash",signature)!=signature:
                 raise ValueError("ASR changed")

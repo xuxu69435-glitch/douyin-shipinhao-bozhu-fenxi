@@ -67,6 +67,23 @@ def register_model_routes(api, data_dir, any_running):
     def refresh_catalog():
         return call(codex.catalog, True)
 
+    @api.post("/settings/asr-test")
+    def asr_test():
+        """Probe only the saved speech endpoint, never a file chosen by the caller."""
+        from .api_transcription import ApiTranscriber, ApiTranscriptionError
+        from .resources import configured_transcriber
+        from .worker import PrerequisiteMissing
+        idle()
+        try:
+            transcriber = configured_transcriber(load_runtime_settings(data_dir, asr_only=True))
+            if not isinstance(transcriber, ApiTranscriber):
+                raise HTTPException(400, "当前使用本地 Whisper，无需测试转写 API。")
+            return {"ok": True, "message": transcriber.test_connection()}
+        except (ApiTranscriptionError, PrerequisiteMissing) as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (ValueError, OSError):
+            raise HTTPException(400, "无法读取语音识别配置，请检查设置后重新保存。") from None
+
     @api.post("/settings/models")
     async def api_models(body: RuntimeSettings):
         if body.model_provider == "local":

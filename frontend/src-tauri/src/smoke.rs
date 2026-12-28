@@ -22,7 +22,12 @@ pub async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
         return Err("renderer bypassed native storage selection".into());
     }
     let settings = request(app, "/api/settings", "GET", None).await?;
-    if settings.get("OPENAI_API_KEY").is_some() { return Err("settings exposed the API key".into()); }
+    if settings.get("OPENAI_API_KEY").is_some() || settings.get("ASR_API_KEY").is_some() {
+        return Err("settings exposed an API key".into());
+    }
+    if settings.get("asr_mode").and_then(Value::as_str) != Some("follow") {
+        return Err("unexpected speech configuration in clean profile".into());
+    }
     let diagnostics = request(app, "/api/diagnostics", "GET", None).await?;
     let asr = request(app, "/api/diagnostics/asr", "GET", None).await?;
     let previous = request(app, "/api/tasks", "GET", None).await?;

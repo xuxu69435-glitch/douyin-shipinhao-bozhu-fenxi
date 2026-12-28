@@ -6,6 +6,7 @@ from pathlib import Path
 from .models import TaskRecord, TaskVideoRecord, LocalBrief
 from .pipeline import analyze_media, sha256_file
 from .resources import configured_transcriber
+from .api_transcription import ApiTranscriptionError
 from .worker import PrerequisiteMissing
 
 
@@ -46,15 +47,18 @@ async def run_local_task(task_id, control, factory, data_dir, configuration):
         with factory.begin() as session:
             session.get(TaskRecord, task_id).phase = phase
 
-    result = await analyze_media(
-        file_path=path, factory=factory, scratch_dir=data_dir / "scratch",
-        platform="local", platform_video_id=fingerprint,
-        author_platform_id="local-file-no-platform-author", title=title, local_caption=brief.caption if brief else "",
-        source_url=f"local://sha256/{fingerprint}",
-        transcriber=configured_transcriber(configuration),
-        generator=generator, progress=progress, fresh_id=task_id if task.force_reanalyze else "",
-        checkpoint=control.checkpoint,
-    )
+    try:
+        result = await analyze_media(
+            file_path=path, factory=factory, scratch_dir=data_dir / "scratch",
+            platform="local", platform_video_id=fingerprint,
+            author_platform_id="local-file-no-platform-author", title=title, local_caption=brief.caption if brief else "",
+            source_url=f"local://sha256/{fingerprint}",
+            transcriber=configured_transcriber(configuration),
+            generator=generator, progress=progress, fresh_id=task_id if task.force_reanalyze else "",
+            checkpoint=control.checkpoint,
+        )
+    except ApiTranscriptionError as exc:
+        raise PrerequisiteMissing("ASR_API_ERROR", str(exc)) from None
     await control.checkpoint()
     with factory.begin() as session:
         task = session.get(TaskRecord, task_id)

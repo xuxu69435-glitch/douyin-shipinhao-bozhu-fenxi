@@ -41,13 +41,14 @@ def main():
     parser.add_argument("path", type=Path, help="local MP4/MOV/MKV with permission to analyze")
     parser.add_argument("--data-dir", type=Path,
                         default=Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share") / "com.douyinanalyst.desktop")
-    parser.add_argument("--whisper-model")
+    parser.add_argument("--whisper-model", help="Use local Whisper for this run instead of the speech API")
     parser.add_argument("--progress", action="store_true",
                         help="Print subtitle and model preview events as JSON lines to stderr")
     parser.add_argument("--report", action="store_true", help="Include the completed report in stdout JSON")
     args = parser.parse_args()
-    configuration = load_runtime_settings(args.data_dir)
+    configuration = load_runtime_settings(args.data_dir, include_asr_key=not args.whisper_model)
     if args.whisper_model:
+        configuration.asr_mode = "local"
         configuration.whisper_model = args.whisper_model
     generator = make_generator(configuration, args.data_dir)
     factory, engine = build_session_factory(args.data_dir)

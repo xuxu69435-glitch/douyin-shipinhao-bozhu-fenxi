@@ -295,7 +295,7 @@ class CodexClient:
     @staticmethod
     def _headers(tokens):
         return {"Authorization": "Bearer " + tokens["access_token"], "ChatGPT-Account-ID": tokens["account_id"],
-                "User-Agent": "DouyinAnalyst/0.1.27", "originator": "douyin-analyst", "OpenAI-Beta": "responses=experimental"}
+                "User-Agent": "DouyinAnalyst/0.1.28", "originator": "douyin-analyst", "OpenAI-Beta": "responses=experimental"}
 
     @staticmethod
     def _check(response):

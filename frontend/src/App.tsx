@@ -247,7 +247,7 @@ export default function App() {
               <label htmlFor="local-caption">标题与发布文案（可选）</label>
               <textarea id="local-caption" value={drafts.local} rows={2} maxLength={2000} disabled={submitting}
                 placeholder="填入作品文案，和原片对照。留空时不会把文件名当成文案。" onChange={e=>setInput(e.target.value)}/>
-              <small>纯文本模型只接收字幕和语音转写。填写文案需使用支持图片的模型，同时发送抽样画面。</small>
+              <small>使用语音 API 时，音轨会发给所选转写服务。填写文案需使用支持图片的分析模型，同时发送抽样画面。</small>
               {forceOption}
               <button className="primary" disabled={!ready || submitting} onClick={() => void submit('local')}>选择本地视频分析<StudioIcon name="arrow"/></button>
             </div> : <>

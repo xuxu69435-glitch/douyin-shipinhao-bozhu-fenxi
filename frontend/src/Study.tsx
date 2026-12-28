@@ -116,7 +116,7 @@ export default function Study({ready}:{ready:boolean}){
       <p>每行粘贴一个已完成分析的抖音作品、主页或微信视频号链接，最多 5 个。按最近成功批次取原片，去重后需 2 至 30 个不同标题。</p>
       <textarea aria-label="实验来源链接" rows={5} placeholder="每行一个链接" value={links} onChange={e=>edit(e.target.value)}/>
       <p>A 仅原始语音转写　·　F 筛除疑似音乐转写　·　M 在 F 基础上加入画面</p>
-      <p>本机重新转写、识别音乐。将打乱顺序的候选标题及各组材料交给当前模型匹配，最多每条 6 次请求。没有转写的语音组按弃答计错。历史分析保持原样。</p>
+      <p>按语音设置重新转写，使用 API 时会分段发送音轨。本机筛选音乐后，将候选标题及各组材料交给分析模型匹配，每条最多 6 次分析请求。没有转写的语音组按弃答计错。历史分析保持原样。</p>
       <button className="primary" disabled={!ready||busy||!links.trim()} onClick={()=>void act('new')}>开始配对实验</button>
     </section>}
     {run && <>

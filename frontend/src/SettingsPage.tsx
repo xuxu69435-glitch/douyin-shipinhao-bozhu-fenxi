@@ -9,22 +9,40 @@ import StorageSettings from './StorageSettings';
 import WxChannelsConnection from './WxChannelsConnection';
 import { StudioIcon } from './StudioIcons';
 
+function serviceHost(address: string) {
+  try { return new URL(address).host || '待填写服务地址'; }
+  catch { return '待填写服务地址'; }
+}
+
 export default function SettingsPage({ ready }: { ready: boolean }) {
   const [settings, setSettings] = useState<RuntimeSettingsView | null>(null);
   const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const [key, setKey] = useState('');
   const [clearKey, setClearKey] = useState(false);
+  const [asrKey, setAsrKey] = useState('');
+  const [clearAsrKey, setClearAsrKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [savedApi, setSavedApi] = useState<Pick<RuntimeSettingsView, 'OPENAI_BASE_URL' | 'OPENAI_MODEL'>>();
-  const addressChanged = !!settings?.api_key_configured && savedApi?.OPENAI_BASE_URL !== settings.OPENAI_BASE_URL.trim().replace(/\/+$/, '');
+  const [original, setOriginal] = useState<RuntimeSettingsView>();
+  const addressChanged = !!settings?.api_key_configured && original?.OPENAI_BASE_URL !== settings.OPENAI_BASE_URL.trim().replace(/\/+$/, '');
   const mode = settings?.performance_mode ?? 'auto';
   const lowMemory = mode === 'low_memory' || (mode === 'auto' && settings?.auto_low_memory);
   const linux = diagnostics?.platform === 'linux';
   const unavailableModel = linux && (settings?.model_provider === 'chatgpt' || settings?.model_provider === 'codex');
   const unavailableCollector = linux && ((settings?.enable_live && settings.collector_provider === 'browser')
     || (settings?.enable_wxchannels && settings.wxchannels_provider === 'yuanbao'));
+  // Older backends without an explicit speech setting used local Whisper.
+  const asrMode = settings?.asr_mode ?? 'local';
+  const custom = asrMode === 'custom';
+  const localService = settings?.model_provider === 'local';
+  const whisper = asrMode === 'local' || (asrMode === 'follow' && !localService && settings?.model_provider !== 'api');
+  const asrBase = custom ? settings?.ASR_BASE_URL : localService ? settings?.LOCAL_BASE_URL : settings?.OPENAI_BASE_URL;
+  const asrModel = settings?.ASR_MODEL?.trim() || (custom ? '' : localService ? settings?.LOCAL_MODEL : settings?.OPENAI_MODEL);
+  const asrChanged = custom && settings?.asr_api_key_configured &&
+    original?.ASR_BASE_URL !== asrBase?.trim().replace(/\/+$/, '');
+  const needsAsrKey = asrChanged && !asrKey.trim() && !clearAsrKey;
+  const cannotSave = busy || unavailableModel || unavailableCollector || needsAsrKey;
 
   useEffect(() => {
     if (!ready) return;
@@ -32,28 +50,41 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
     void Promise.all([apiRequest<RuntimeSettingsView>('/api/settings'), apiRequest<Diagnostics>('/api/diagnostics')])
       .then(([configuration, checks]) => { if (active) {
         setSettings(configuration);
-        setSavedApi({ OPENAI_BASE_URL: configuration.OPENAI_BASE_URL, OPENAI_MODEL: configuration.OPENAI_MODEL });
+        setOriginal(configuration);
         setDiagnostics(checks);
       } })
       .catch(err => { if (active) setError(String(err)); });
     return () => { active = false; };
   }, [ready]);
 
-  const save = async (test = false) => {
+  const changeAsrMode = (next: RuntimeSettingsView['asr_mode']) => {
     if (!settings) return;
+    setAsrKey(''); setClearAsrKey(false); setMessage(''); setError('');
+    setSettings({ ...settings, asr_mode: next, ASR_BASE_URL: original?.ASR_BASE_URL ?? '',
+      ASR_MODEL: next === 'custom' && original?.asr_mode === 'custom' ? original.ASR_MODEL : '' });
+  };
+
+  const save = async (test?: 'model' | 'asr') => {
+    if (!settings || !original || cannotSave) return;
     setBusy(true); setMessage(''); setError('');
     try {
       const { api_key_configured: _configured, api_key_encrypted: _encrypted, data_dir: _directory,
-        auto_low_memory: _auto, ...values } = settings;
-      // A local save must never apply a hidden, unfinished API key change.
-      const credentials = settings.model_provider === 'local'
-        ? { ...savedApi, OPENAI_API_KEY: null }
-        : { OPENAI_API_KEY: clearKey ? '' : key || null };
-      const saved = await apiRequest<RuntimeSettingsView>('/api/settings', 'POST', { ...values, ...credentials });
-      setSavedApi({ OPENAI_BASE_URL: saved.OPENAI_BASE_URL, OPENAI_MODEL: saved.OPENAI_MODEL });
-      setSettings(saved); setKey(''); setClearKey(false);
+        auto_low_memory: _auto, asr_api_key_configured: _speech, ...values } = settings;
+      // Preserve hidden endpoints and their saved credentials. Only the selected
+      // service may apply a new key or an explicit clear.
+      const credentials = settings.model_provider === 'api'
+        ? { OPENAI_API_KEY: clearKey ? '' : key || null }
+        : { OPENAI_BASE_URL: original.OPENAI_BASE_URL, OPENAI_MODEL: original.OPENAI_MODEL, OPENAI_API_KEY: null };
+      const saved = await apiRequest<RuntimeSettingsView>('/api/settings', 'POST', {
+        ...values, ...credentials, asr_mode: asrMode,
+        ASR_MODEL: whisper ? '' : settings.ASR_MODEL ?? '',
+        ASR_BASE_URL: (custom ? settings : original).ASR_BASE_URL ?? '',
+        ASR_API_KEY: custom ? (clearAsrKey ? '' : asrKey.trim() || null) : null,
+      });
+      setOriginal(saved); setSettings(saved);
+      setKey(''); setClearKey(false); setAsrKey(''); setClearAsrKey(false);
       if (test) {
-        const result = await apiRequest<{ message: string }>('/api/settings/test', 'POST');
+        const result = await apiRequest<{ message: string }>(test === 'asr' ? '/api/settings/asr-test' : '/api/settings/test', 'POST');
         setMessage(result.message);
       } else setMessage('已保存。新建或恢复的任务将使用新配置，无需重启。');
     } catch (err) { setError(String(err)); }
@@ -65,7 +96,8 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
     <p>选择分析模型和采集方式，管理这台电脑上的素材与报告。</p></header>
     {!settings ? (error ? <div className="warning" role="alert">{error}</div> : <p className="muted">{ready ? '正在读取配置…' : '请等待本地后端连接。'}</p>) : <div className="settings-layout">
       <nav className="settings-index" aria-label="设置目录">
-        <a href="#model-connection"><span>01</span>模型连接</a><a href="#collector-connection"><span>02</span>素材采集</a><a href="#local-data"><span>03</span>本机数据</a>
+        <a href="#model-connection"><span>01</span>模型连接</a><a href="#speech-connection"><span>02</span>语音识别</a>
+        <a href="#collector-connection"><span>03</span>素材采集</a><a href="#local-data"><span>04</span>本机数据</a>
       </nav>
       <div className="settings-content">
       <section className="settings-section" id="model-connection" aria-labelledby="model-title">
@@ -79,7 +111,11 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
             ['chatgpt', 'ChatGPT 应用授权', '保留已有浏览器授权方式']] as const)
             .filter(([id]) => !linux || id === 'api' || id === 'local').map(([id, title, description]) =>
             <button key={id} aria-pressed={settings.model_provider === id} className={settings.model_provider === id ? 'provider-choice selected' : 'provider-choice'}
-              disabled={busy} onClick={() => setSettings({ ...settings, model_provider: id })}><strong>{title}</strong><small>{description}</small></button>)}
+              disabled={busy} onClick={() => {
+                if (id === settings.model_provider) return;
+                setMessage(''); setError('');
+                setSettings({ ...settings, model_provider: id, ASR_MODEL: asrMode === 'follow' ? '' : settings.ASR_MODEL });
+              }}><strong>{title}</strong><small>{description}</small></button>)}
         </div>
         {unavailableModel ? <p className="wide-field reason" role="alert">原模型登录方式只支持 Windows，请手动选择本机可用的模型通道。</p>
         : settings.model_provider === 'codex' ? <CodexConnection model={settings.CODEX_MODEL} effort={settings.CODEX_REASONING_EFFORT}
@@ -124,6 +160,20 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
           clearing={clearKey} busy={busy} model={settings.OPENAI_MODEL}
           onModel={model => setSettings(previous => previous && ({ ...previous, OPENAI_MODEL: model }))}/>
         </>}
+        </div>
+      </section>
+      <section className="settings-section" id="speech-connection" aria-labelledby="speech-title">
+        <div className="settings-section-heading"><h2 id="speech-title">语音识别</h2>
+          <p>优先使用原片字幕，缺少字幕时用语音转写补充。</p>
+        </div>
+        <div className="settings-form">
+        <label>语音识别方式
+          <select disabled={busy} value={asrMode} onChange={event => changeAsrMode(event.target.value as RuntimeSettingsView['asr_mode'])}>
+            <option value="follow">跟随分析模型</option>
+            <option value="custom">独立转写 API</option>
+            <option value="local">本地 Whisper</option>
+          </select>
+        </label>
         <label>分析资源模式
           <select disabled={busy} value={mode}
             onChange={event => setSettings({ ...settings, performance_mode: event.target.value as RuntimeSettingsView['performance_mode'] })}>
@@ -131,15 +181,60 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
             <option value="standard">标准</option>
             <option value="low_memory">轻量（2 核 / 2 GB）</option>
           </select>
-          <span>{lowMemory ? '一次处理一条作品，语音使用 tiny INT8，可能降低转写精度。' :
+          <span>{lowMemory ? (whisper ? '一次处理一条作品，使用 tiny INT8，可能降低转写精度。' : '一次处理一条作品，转写模型由服务端运行。') :
             '自动模式会在 2 核或低内存设备上切换到轻量模式。'}</span>
         </label>
+        {whisper ? <>
         <label>本地语音识别模型
           <input disabled={busy || lowMemory} value={lowMemory ? 'tiny' : settings.whisper_model} placeholder="small，或已下载模型的完整目录"
             onChange={event => setSettings({ ...settings, whisper_model: event.target.value })}/>
           <span>{lowMemory ? '首次使用会下载 tiny 权重。切回标准模式可继续使用原模型。' :
             '首次使用模型名称时会下载权重，也可填写本地模型目录。'}</span>
         </label>
+        <p className="muted asr-note">{asrMode === 'follow' && '当前套餐授权不提供音频转写接口，使用本地 Whisper。'}
+          音频在本机处理。生成的文字会交给所选分析模型。</p>
+        </> : <>
+        {custom && <>
+          <label>转写基础地址 <small>ASR_BASE_URL</small>
+            <input type="url" autoComplete="off" disabled={busy} value={settings.ASR_BASE_URL ?? ''}
+              placeholder="https://服务地址/v1" onChange={event => {
+                setSettings({ ...settings, ASR_BASE_URL: event.target.value }); setAsrKey(''); setClearAsrKey(false);
+              }}/>
+            <span>使用 HTTPS，本机回环地址也支持 HTTP。</span>
+          </label>
+          <label>转写密钥 <small>ASR_API_KEY</small>
+            <input type="password" autoComplete="off" disabled={busy} value={asrKey}
+              placeholder={settings.asr_api_key_configured && !asrChanged && !clearAsrKey ? '已配置，留空沿用此地址的密钥' : '独立密钥，本机免密服务可留空'}
+              onChange={event => { setAsrKey(event.target.value); setClearAsrKey(false); }}/>
+            <span>与分析密钥分开保存。{linux ? 'Linux 配置文件按 0600 权限明文保存。' : 'Windows 使用当前用户加密。'}</span>
+          </label>
+          {settings.asr_api_key_configured && <label className="checkbox"><input type="checkbox" disabled={busy} checked={clearAsrKey}
+            onChange={event => { setClearAsrKey(event.target.checked); setAsrKey(''); }}/>清除已保存的转写密钥</label>}
+          {needsAsrKey && <p className="wide-field reason asr-note" role="alert">转写地址已更改。请填写新地址的密钥，或勾选清除旧转写密钥。</p>}
+          <label className="wide-field">转写模型 <small>ASR_MODEL</small>
+            <input disabled={busy} value={settings.ASR_MODEL ?? ''} placeholder="填写转写服务提供的模型 ID"
+              onChange={event => setSettings({ ...settings, ASR_MODEL: event.target.value })}/>
+          </label>
+        </>}
+        <div className="wide-field asr-destination">
+          <strong>{custom ? '独立转写 API' : localService ? '跟随本机服务 · 免密' : '沿用分析 API 地址与密钥'}</strong>
+          <span>{serviceHost(asrBase ?? '')}　·　{asrModel || '待选择模型'}</span>
+          <p>转写时会向该服务发送从视频提取的音频。模型须支持 /audio/transcriptions 和 verbose_json 分段时间戳，普通对话模型通常不支持。</p>
+        </div>
+        {!custom && <details className="wide-field asr-advanced" open={!!original?.ASR_MODEL && original.asr_mode === 'follow'}>
+          <summary>高级设置 · 单独指定转写模型</summary>
+          <label>转写模型 <small>ASR_MODEL</small>
+            <input disabled={busy} value={settings.ASR_MODEL ?? ''} placeholder="留空时跟随分析模型"
+              onChange={event => setSettings({ ...settings, ASR_MODEL: event.target.value })}/>
+            <span>只更换模型 ID，服务地址和认证方式保持不变。</span>
+          </label>
+        </details>}
+        <div className="wide-field asr-probe">
+          <button className="plain" disabled={cannotSave || !asrBase?.trim() || !asrModel?.trim()}
+            onClick={() => void save('asr')}>保存并测试语音识别</button>
+          <span>测试只发送 1 秒合成静音，服务商可能计费。</span>
+        </div>
+        </>}
         {lowMemory && settings.model_provider === 'local' && <p className="wide-field reason">轻量模式只限制分析程序的资源占用。2 GB 服务器建议将大模型部署在其他机器，通过本机端口转发连接。</p>}
         </div>
       </section>
@@ -196,7 +291,7 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
       <StorageSettings directory={settings.data_dir}/>
       <section className="runtime-checks"><h3>本机环境</h3>
         {diagnostics && <p>FFmpeg：{diagnostics.ffmpeg ? '可用' : '缺失'} · FFprobe：{diagnostics.ffprobe ? '可用' : '缺失'} ·
-          采集组件：{diagnostics.packages.f2 ?? '未安装'} · 语音组件：{diagnostics.packages['faster-whisper'] ?? '未安装'}</p>}
+          采集组件：{diagnostics.packages.f2 ?? '未安装'} · 本地 Whisper：{diagnostics.packages['faster-whisper'] ?? '未安装'}</p>}
       </section>
       </div></section>
       <div className="settings-save-bar">
@@ -205,8 +300,8 @@ export default function SettingsPage({ ready }: { ready: boolean }) {
         {message && <p className="success" role="status">{message}</p>}
         <div className="settings-save-actions"><p>{settings.model_provider === 'local' ?
           '测试仅向本地服务发送示例字幕，不检查图片能力。' : '测试会发送一句示例字幕，并使用少量模型额度。'}</p>
-          <div className="actions"><button className="plain" disabled={busy || unavailableModel || unavailableCollector} onClick={() => void save(true)}>{busy ? '正在处理…' : '保存并测试所选模型'}</button>
-          <button className="primary" disabled={busy || unavailableModel || unavailableCollector} onClick={() => void save()}><StudioIcon name="check"/>保存配置</button></div>
+          <div className="actions"><button className="plain" disabled={cannotSave} onClick={() => void save('model')}>{busy ? '正在处理…' : '保存并测试所选模型'}</button>
+          <button className="primary" disabled={cannotSave} onClick={() => void save()}><StudioIcon name="check"/>保存配置</button></div>
         </div>
       </div></div>
     </div>}

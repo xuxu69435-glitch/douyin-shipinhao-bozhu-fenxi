@@ -17,6 +17,7 @@ from .insights import InsightGenerator, anchor_insight
 from .media import extract_audio, probe_media
 from .models import TranscriptSegment, VideoAnalysis, VideoRecord, AnalysisRun
 from .transcription import Transcriber, FasterWhisperTranscriber
+from .api_transcription import ApiTranscriber
 from . import subtitle_track, soundtrack
 from .models import AudioProfile
 from .worker import TaskPaused, TaskCancelled
@@ -127,14 +128,32 @@ async def _audio_thread(function, *args):
         raise
 
 
+async def checked_audio_job(function, checkpoint):
+    """Run blocking ASR while checking task state on the owner loop before every upload."""
+    loop = asyncio.get_running_loop()
+    owner = asyncio.current_task()
+
+    async def before_upload():
+        if owner.cancelling():
+            raise TaskCancelled()
+        if checkpoint:
+            await checkpoint()
+
+    def check():
+        asyncio.run_coroutine_threadsafe(before_upload(), loop).result()
+
+    return await _audio_thread(function, check)
+
+
 async def _prepare_tracks(path, audio_path, info, transcriber, use_subtitles, detect_music,
                           frame_directory, checkpoint, progress):
     from .frame_sampling import sample_video
     duration = float(info.get("format", {}).get("duration", 0))
     duration_ms = round(duration * 1000)
     low = getattr(transcriber, "low_memory", False)
+    via_api = isinstance(transcriber, ApiTranscriber)
     if low:
-        emit("status", "低内存模式 · tiny 语音识别，逐条处理作品")
+        emit("status", "低内存模式 · 语音 API，逐条处理作品" if via_api else "低内存模式 · tiny 语音识别，逐条处理作品")
     priority = []
     if use_subtitles:
         if progress:
@@ -169,6 +188,27 @@ async def _prepare_tracks(path, audio_path, info, transcriber, use_subtitles, de
         with timed("提取画面"):
             return await sample_video(path, frame_directory, duration, checkpoint, low_memory=low)
 
+    async def recognize(screen_task):
+        emit("status", "正在通过语音 API 转写音轨" if via_api else "正在识别语音")
+        try:
+            with timed("语音识别"):
+                if via_api:
+                    return await checked_audio_job(
+                        lambda check: transcriber.transcribe(audio_path, checkpoint=check), checkpoint)
+                return await _audio_thread(transcriber.transcribe, audio_path)
+        except (TaskPaused, TaskCancelled):
+            raise
+        except Exception:
+            # An unavailable speech engine must not block a complete OCR track.
+            if needs_speech(await screen_task):
+                raise
+            emit("status", "语音识别不可用，画面字幕已覆盖全片")
+
+    async def music():
+        emit("status", "正在区分讲话与背景音乐")
+        with timed("音轨筛选"):
+            return await _audio_thread(soundtrack.detect, audio_path)
+
     async def audio(screen_task):
         result = profile = screened = None
         if not (speech or detect_music):
@@ -182,17 +222,15 @@ async def _prepare_tracks(path, audio_path, info, transcriber, use_subtitles, de
             if speech and (not screen_task.done() or needs_speech(screen_task.result())):
                 if checkpoint:
                     await checkpoint()
-                emit("status", "正在识别语音")
-                try:
-                    with timed("语音识别"):
-                        result = await _audio_thread(transcriber.transcribe, audio_path)
-                except (TaskPaused, TaskCancelled):
-                    raise
-                except Exception:
-                    # An unavailable speech engine must not block a complete OCR track.
-                    if needs_speech(await screen_task):
-                        raise
-                    emit("status", "语音识别不可用，画面字幕已覆盖全片")
+                if via_api and detect_music:
+                    # Detect sound locally during the network wait. Join both readers before unlink.
+                    async with asyncio.TaskGroup() as group:
+                        detection = group.create_task(music())
+                        transcription = group.create_task(recognize(screen_task))
+                    result = transcription.result()
+                    screened, profile = soundtrack.classify(*detection.result(), result.segments if result else ())
+                    return result, screened, profile
+                result = await recognize(screen_task)
             if detect_music:
                 if checkpoint:
                     await checkpoint()
@@ -210,7 +248,10 @@ async def _prepare_tracks(path, audio_path, info, transcriber, use_subtitles, de
             speech_task = group.create_task(audio(screen_task))
             frame_task = None if low else group.create_task(frames())
     except ExceptionGroup as errors:
-        raise errors.exceptions[0] from None
+        error = errors
+        while isinstance(error, ExceptionGroup):
+            error = error.exceptions[0]
+        raise error from None
     if checkpoint:
         await checkpoint()
     # Limit decoder overlap on small hosts. The priority of subtitles is
@@ -256,9 +297,9 @@ async def analyze_media(
     llm_model = getattr(generator, "model", None)
     if not asr_model or not llm_model:
         raise ValueError("Transcriber.model_version and generator.model must be explicit for caching")
-    use_subtitles = isinstance(transcriber, FasterWhisperTranscriber) or any(
+    detect_music = isinstance(transcriber, (FasterWhisperTranscriber, ApiTranscriber))
+    use_subtitles = detect_music or any(
         item.get("codec_type") == "subtitle" for item in media_info.get("streams", []))
-    detect_music = isinstance(transcriber, FasterWhisperTranscriber)
     policy = subtitle_track.POLICY + ("+" + soundtrack.POLICY if detect_music else "")
     raw_version = version_key("asr", media_hash, asr_model, "pipeline-m1-v1", provenance)
     transcript_version = (version_key("subs", raw_version, policy)
