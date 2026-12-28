@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiRequest, type TaskView, type WorkspacePlatform, platformNames } from './api';
+import TaskProgress from './TaskProgress';
 
 export type SavedSource = { platform: WorkspacePlatform; title: string } & (
   { kind: 'video'; video_id: string; version: string; frames: number } |
@@ -27,8 +28,9 @@ export function useSavedSource(platform: WorkspacePlatform, text: string) {
 export type Focus = { task: TaskView; title?: string; frames?: number; since: number };
 type Action = 'pause' | 'resume' | 'cancel';
 export const phaseNames: Record<string,string> = {
+  subtitle_parallel:'同步识别画面字幕和语音',
   music:'区分音乐、歌声与讲话', speech_and_frames:'同步转写语音和提取画面', subtitle_track:'读取原片字幕轨', subtitle_screen:'识别画面字幕', speech_fill:'为缺少字幕的片段提取语音',
-  subtitle_merge:'按时间合并字幕', sample_frames:'提取关键画面', model_analysis:'模型分析中',
+  subtitle_merge:'按时间合并字幕', sample_frames:'整理关键画面', model_analysis:'模型分析中',
   waiting_for_collector:'等待采集',collector:'准备任务',resolve_creator:'解析链接',download_media:'收录原片',
   fetch_posts:'读取博主作品列表',fetch_detail:'读取作品详情',download_failed:'原片收录未完成',
   transcribe_and_analyze:'转写与内容分析',transcription:'提取语音',analysis:'核对分析结果',
@@ -49,12 +51,12 @@ function workflow(task: TaskView): [string[],number] {
     return [['核查材料','分析内容','核验证据','生成报告'],
       phase==='finished'?3:phase==='verify_evidence'?2:phase==='propagation_review'?1:0];
   }
-  const stage = ['music','speech_and_frames','subtitle_track','subtitle_screen','speech_fill','subtitle_merge','transcribe_and_analyze','transcription'].includes(phase)?2:
+  const stage = ['music','speech_and_frames','subtitle_track','subtitle_parallel','subtitle_screen','speech_fill','subtitle_merge','transcribe_and_analyze','transcription'].includes(phase)?2:
     ['model_analysis','sample_frames','visual_and_caption','verify_evidence','analysis','processing_failed'].includes(phase)?3:
     ['finished','creator_report'].includes(phase)?4:['fetch_detail','fetch_posts','download_media','download_failed'].includes(phase)?1:0;
   if (task.source_kind==='local') return [['导入原片','整理字幕','分析内容','生成报告'],Math.max(0,stage-1)];
   if (task.source_kind==='profile') return [['解析主页','获取作品','逐条分析','汇总报告'],
-    stage===4?3:task.active_works?.length||task.success_count||task.failure_count?2:Math.min(stage,1)];
+    stage===4?3:stage>=2||task.active_works?.length||task.success_count||task.failure_count?2:Math.min(stage,1)];
   return [['解析链接','采集作品','字幕与画面','模型分析','生成报告'],stage];
 }
 
@@ -63,6 +65,7 @@ export default function TaskFocus({focus, task, close, change, retrySource, open
   retrySource: () => void; open: () => void; error: string;
 }) {
   const [clock,setClock] = useState(Date.now);
+  const [startedAt,setStartedAt] = useState(focus.since);
   const active=['queued','running','pausing','cancelling'].includes(task.status);
   useEffect(() => {
     if (!active) return;
@@ -79,7 +82,7 @@ export default function TaskFocus({focus, task, close, change, retrySource, open
   const stopped=task.status==='failed'||task.status==='blocked';
   const noResult=task.status==='completed'&&!complete;
   const batch=task.source_kind==='profile' && active && task.active_works?.length ? task.active_works : [];
-  const seconds=Math.max(0,Math.floor((clock-focus.since)/1000));
+  const seconds=Math.max(0,Math.floor((clock-(queued ? focus.since : startedAt))/1000));
   const stage=batch.length?'正在分析博主作品':phaseNames[task.phase]||'处理作品';
   const title=complete ? ((task.stop_reason==='cached_review'||(task.reused_count===task.success_count && !!task.reused_count))?'已核对已有结果':task.failure_count>0?`已完成 ${task.success_count} 条，${task.failure_count} 条未完成`:'分析完成') :
     queued?'等待执行':task.status==='pausing'?'正在暂停':task.status==='cancelling'?'正在取消':
@@ -96,6 +99,7 @@ export default function TaskFocus({focus, task, close, change, retrySource, open
     task.phase==='download_media'?(task.force_reanalyze?'从平台重新下载原片，保留历史版本。':'正在收录并校验原片。'):
     task.source_kind==='review'?(focus.frames?`使用本机材料 · ${focus.frames} 张画面`:'使用本机已收录的原片材料'):
     task.phase==='music'?'识别背景音乐和讲话重叠的片段，检查转写内容。':
+    task.phase==='subtitle_parallel'?'按原片时间对齐画面字幕和语音，优先保留已有字幕。':
     task.phase==='subtitle_screen'?'从连续画面中查找已有字幕，保留时间位置。':
     task.phase==='speech_and_frames'?'只用语音补充空缺字幕，同时提取关键画面。':
     task.phase==='speech_fill'?'优先保留原片字幕，语音转写只补充未覆盖的部分。':
@@ -115,6 +119,7 @@ export default function TaskFocus({focus, task, close, change, retrySource, open
       {batch.map((item,i)=><div key={i}><span title={item.title}>{item.title.split('#')[0].trim()||item.title||'未命名作品'}</span>
         <b>{phaseNames[item.phase]||'处理中'}</b></div>)}
     </div>}
+    {!queued && <TaskProgress taskId={task.id} active={active} onStartedAt={setStartedAt}/>}
     {task.error_message && task.error_message!==caption && !offline && <details><summary>查看详细原因</summary><p>{task.error_message}</p></details>}
     <div className="actions">
       {complete && <button className="primary" onClick={open}>打开报告</button>}

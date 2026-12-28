@@ -40,6 +40,10 @@ pub async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
         tokio_sleep().await;
     }
     if !blocked { return Err("offline sample was not truthfully blocked".into()); }
+    let progress = request(app, &format!("/api/tasks/{id}/progress?after=0&wait_ms=0"), "GET", None).await?;
+    if !progress["cursor"].is_u64() || progress["events"][0]["kind"] != "status" {
+        return Err("offline progress stream unavailable".into());
+    }
     let mut media_range = false;
     if let Ok(video_id) = std::env::var("ANALYST_SMOKE_VIDEO_ID") {
         let url = backend_media_url(app.state::<BackendState>(), video_id)?;
@@ -71,7 +75,7 @@ pub async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
     }
     Ok(json!({"ok": true, "type": "OFFLINE_TAURI_SIDECAR_SMOKE",
         "authenticated_proxy": true, "invalid_proxy_path_rejected": true,
-        "settings_key_not_exposed": true, "blocked_sample": true,
+        "settings_key_not_exposed": true, "blocked_sample": true, "progress_proxy": true,
         "host_pid": std::process::id(), "custom_storage_verified":custom_storage_verified,
         "previous_task_count": previous.as_array().map(|tasks| tasks.len()).unwrap_or(0),
         "sidecar_pid": sidecar_pid, "backend_pid": diagnostics["process_id"],

@@ -63,13 +63,15 @@ export async function connectBackend(): Promise<void> {
   throw new Error(`本地后端未就绪：${lastError}`);
 }
 
-export async function apiRequest<T>(path: string, method = 'GET', payload?: unknown): Promise<T> {
+export async function apiRequest<T>(path: string, method = 'GET', payload?: unknown, signal?: AbortSignal): Promise<T> {
   if (desktopMode) {
     return await invoke<T>('backend_request', { path, method, body: payload ?? null });
   }
   if (!connection) throw new Error('后端连接尚未建立');
   const res = await fetch(`${connection.base_url}${path}`, {
     method,
+    signal,
+    cache: 'no-store',
     headers: { 'X-Analyst-Token': connection.token, 'Content-Type': 'application/json' },
     body: payload === undefined ? undefined : JSON.stringify(payload),
   });
@@ -82,6 +84,23 @@ export async function apiRequest<T>(path: string, method = 'GET', payload?: unkn
     throw new Error(detail);
   }
   return (await res.json()) as T;
+}
+
+export type ProgressEvent = {
+  id: number;
+  kind: 'ocr' | 'embedded' | 'asr' | 'status' | 'model' | 'summary' | 'timing';
+  text: string;
+  video_id: string;
+  title: string;
+  start_ms: number | null;
+  end_ms: number | null;
+  elapsed_ms: number;
+};
+export type ProgressBatch = { cursor: number; elapsed_ms?: number; reset: boolean; events: ProgressEvent[] };
+
+export function readTaskProgress(id: string, after: number, waitMs: number, signal: AbortSignal) {
+  const path = `/api/tasks/${encodeURIComponent(id)}/progress?after=${after}&wait_ms=${waitMs}`;
+  return apiRequest<ProgressBatch>(path, 'GET', undefined, signal);
 }
 
 export type VideoView = {
@@ -271,7 +290,9 @@ export async function selectLocalVideo(): Promise<string | null> {
 }
 
 export type RuntimeSettingsView = {
-  model_provider: 'api' | 'chatgpt' | 'codex'; CHATGPT_MODEL: string;
+  model_provider: 'api' | 'chatgpt' | 'codex' | 'local'; CHATGPT_MODEL: string;
+  LOCAL_BASE_URL: string; LOCAL_MODEL: string; LOCAL_VISION: boolean;
+  performance_mode: 'auto' | 'standard' | 'low_memory'; auto_low_memory: boolean;
   CODEX_MODEL: string; CODEX_REASONING_EFFORT: 'provider_default' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   OPENAI_BASE_URL: string; OPENAI_MODEL: string; api_key_configured: boolean;
   api_key_encrypted: boolean; enable_live: boolean; cookie_file: string;
@@ -282,6 +303,7 @@ export type RuntimeSettingsView = {
 };
 
 export type Diagnostics = {
+  platform?: 'windows' | 'linux';
   ffmpeg: boolean; ffprobe: boolean; data_dir: string; agent_enabled: boolean;
   packages: { f2: string | null; 'faster-whisper': string | null };
 };

@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(resolve(root, 'browser-helper/package.json'));
 const { chromium } = require('playwright-core');
-const dist = resolve(root, 'frontend/dist');
+const dist = resolve(root, process.env.ANALYST_MODEL_UI_DIST || 'frontend/dist');
 const version = JSON.parse(await readFile(resolve(root, 'frontend/package.json'), 'utf8')).version;
-const output = resolve(root, '.media/model-settings-ui-' + version);
+const output = resolve(root, '.media/model-settings-ui-' + version + '-' + Date.now());
 await mkdir(output, { recursive: true });
 const server = createServer(async (request, response) => {
   const path = resolve(dist, '.' + new URL(request.url, 'http://localhost').pathname);
@@ -33,11 +33,14 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
+    const linux = new URL(location.href).searchParams.get('platform') === 'linux';
     const fixture = window.modelSettingsFixture = {
       state: { status: 'disconnected', sharing: false }, calls: [], polls: 0, modelAttempts: 0,
       models: [{ slug: 'fixture-codex', displayName: 'Fixture Codex', reasoning_levels: ['low', 'high'] }],
       settings: { model_provider: 'chatgpt', CHATGPT_MODEL: 'fixture-legacy', CODEX_MODEL: '', CODEX_REASONING_EFFORT: 'provider_default',
         OPENAI_BASE_URL: 'https://example.invalid/v1', OPENAI_MODEL: 'fixture-api', api_key_configured: true,
+        LOCAL_BASE_URL: 'http://127.0.0.1:11434/v1', LOCAL_MODEL: '', LOCAL_VISION: false,
+        performance_mode: 'auto', auto_low_memory: linux,
         api_key_encrypted: true, enable_live: false, collector_provider: 'browser', browser_background: true,
         cookie_file: '', whisper_model: 'small', data_dir: 'test_fixture' },
     };
@@ -53,7 +56,7 @@ try {
         return fixture.settings;
       }
       if (path === '/api/settings') return fixture.settings;
-      if (path === '/api/diagnostics') return { ffmpeg: true, ffprobe: true, packages: {} };
+      if (path === '/api/diagnostics') return { platform: linux ? 'linux' : 'windows', ffmpeg: true, ffprobe: true, packages: {} };
       if (path === '/api/douyin/browser-login') return { status: 'idle', active: false };
       if (path === '/api/douyin/session') return { configured: false };
       if (path === '/api/chatgpt/status') return { status: 'connected', sharing: true };
@@ -79,6 +82,7 @@ try {
         return { models: fixture.models, version: '0.200.0', update: fixture.update ?? 'checked' };
       }
       if (path === '/api/settings/models') {
+        if (body?.model_provider === 'local') return [{slug:'test_fixture-local',displayName:'Local'}];
         if (fixture.hold) return new Promise(done => { fixture.apiRelease = done; });
         if (fixture.apiFail) throw new Error('HTTP 404');
         return fixture.apiModels ?? [
@@ -224,10 +228,54 @@ try {
   await page.getByText(/服务商返回 1 个模型/).waitFor();
   await page.getByRole('checkbox',{name:'清除已保存的密钥'}).check();
   assert.equal(await picker.count(),0);
+  await page.getByRole('button', {name:/本地模型/}).click();
+  assert.equal(await keyBox.count(),0);
+  const localAddress = page.getByLabel(/本地服务地址/);
+  assert.equal(await localAddress.inputValue(),'http://127.0.0.1:11434/v1');
+  await localAddress.fill('http://127.0.0.1:1234/v1');
+  await page.clock.fastForward(1300);
+  await page.getByRole('combobox', {name:'本机服务模型'}).selectOption('test_fixture-local');
+  const localRead = await page.evaluate(() => window.modelSettingsFixture.calls.filter(c=>c.path==='/api/settings/models').at(-1).body);
+  assert.deepEqual(localRead, {model_provider:'local', LOCAL_BASE_URL:'http://127.0.0.1:1234/v1'});
+  await page.getByLabel(/发送给本地模型的材料/).selectOption('vision');
+  const mode = page.getByLabel(/分析资源模式/);
+  const speech = page.getByLabel(/本地语音识别模型/);
+  await speech.fill('base');
+  await mode.selectOption('low_memory');
+  assert.equal(await speech.inputValue(),'tiny');
+  assert.equal(await speech.isDisabled(),true);
+  await page.getByRole('button',{name:'保存并测试所选模型'}).click();
+  await page.getByText(/test_fixture: validation passed/).waitFor();
+  const localSave = await page.evaluate(() => window.modelSettingsFixture.calls.filter(c=>c.path==='/api/settings'&&c.method==='POST').at(-1).body);
+  assert.equal(localSave.model_provider,'local');
+  assert.equal(localSave.OPENAI_API_KEY,null);
+  assert.equal(localSave.OPENAI_MODEL,'new-provider');
+  assert.equal(localSave.LOCAL_MODEL,'test_fixture-local');
+  assert.equal(localSave.LOCAL_VISION,true);
+  assert.equal(localSave.performance_mode,'low_memory');
+  assert.equal(localSave.whisper_model,'base');
+  assert.equal('auto_low_memory' in localSave,false);
+  await page.screenshot({path:resolve(output,'local-model.png'), fullPage:true});
+  await mode.selectOption('standard');
+  assert.equal(await speech.inputValue(),'base');
+  assert.equal(await speech.isDisabled(),false);
   await page.setViewportSize({ width: 920, height: 640 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.goto(`http://127.0.0.1:${server.address().port}/?platform=linux`);
+  await page.getByRole('button', { name: '模型与数据设置', exact: true }).click();
+  await page.getByText(/Linux 支持本地模型/).waitFor();
+  assert.equal(await page.getByRole('group',{name:'模型接入方式'}).getByRole('button').count(),2);
+  assert.equal(await page.getByRole('button',{name:'保存配置',exact:true}).isDisabled(),true);
+  assert.equal(await page.locator('.settings-page').getByText(/Edge|元宝|ChatGPT/).count(),0);
+  assert.equal(await speech.inputValue(),'tiny');
+  await page.getByRole('button', { name: /兼容 API 服务/ }).click();
+  await page.getByText(/明文写入配置文件/).waitFor();
+  assert.equal(await page.getByRole('button',{name:'保存配置',exact:true}).isEnabled(),true);
+  await page.screenshot({path:resolve(output,'linux-fixture.png'),fullPage:true});
   assert.deepEqual(errors, []);
   const result = { version, provenance: 'test_fixture', viewport: '1280x850 and 920x640',
+    local_discovery_no_credentials:true, local_vision_saved:true, low_memory_preserves_speech_model:true,
+    linux_settings_simulated:true,
     api_auto_list:true, api_random_new_model:true, api_filter_select_save:true, api_stale_response_ignored:true,
     api_new_address_requires_key:true, api_manual_id_fallback:true, api_clear_key_resets_list:true,
     periodic_refresh:true, reconnect_refresh:true, stale_account_response_ignored:true,
@@ -236,6 +284,7 @@ try {
     catalog_failure_then_refresh: true, model_and_reasoning_saved: true, api_model_discovery: true,
     uncaught_browser_errors: errors.length, real_account_tested: false };
   await writeFile(resolve(output, 'result.json'), JSON.stringify(result, null, 2) + '\n');
+  console.log(output);
   console.log(JSON.stringify(result, null, 2));
 } finally {
   if (browser) await browser.close();

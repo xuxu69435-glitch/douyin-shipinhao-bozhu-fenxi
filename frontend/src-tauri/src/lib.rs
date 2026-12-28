@@ -37,6 +37,39 @@ struct StorageState {
     changing: AtomicBool,
 }
 
+// The progress cursor and bounded wait are the only query parameters exposed over IPC.
+fn allowed_api_path(path: &str, method: &str) -> bool {
+    let Some((route, query)) = path.split_once('?') else {
+        return path.starts_with("/api/") && !path.starts_with("/api/storage/")
+            && path.chars().all(|c| c.is_ascii_alphanumeric() || "_-/".contains(c));
+    };
+    let Some(id) = route.strip_prefix("/api/tasks/").and_then(|s| s.strip_suffix("/progress")) else {
+        return false;
+    };
+    let Some((after, wait)) = query.strip_prefix("after=").and_then(|s| s.split_once("&wait_ms=")) else {
+        return false;
+    };
+    method == "GET" && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+        && after.bytes().all(|c| c.is_ascii_digit()) && after.parse::<u64>().is_ok()
+        && wait.bytes().all(|c| c.is_ascii_digit()) && wait.parse::<u16>().is_ok_and(|n| n <= 15000)
+}
+
+#[cfg(test)]
+#[test]
+fn restrict_progress_query() {
+    assert!(allowed_api_path("/api/tasks/t_12-3/progress?after=0&wait_ms=15000", "GET"));
+    assert!(allowed_api_path("/api/tasks", "POST"));
+    assert!(!allowed_api_path("/api/tasks/t/progress?after=0&wait_ms=0", "POST"));
+    for path in [
+        "/api/storage/migrate", "/api/tasks/t/videos?after=0&wait_ms=0",
+        "/api/tasks/t/other/progress?after=0&wait_ms=0", "/api/tasks/t/progress?after=0&wait_ms=15001",
+        "/api/tasks/t/progress?after=-1&wait_ms=0", "/api/tasks/t/progress?after=0&wait_ms=0&x=1",
+    ] {
+        assert!(!allowed_api_path(path, "GET"));
+    }
+}
+
 #[tauri::command]
 async fn backend_request(
     state: State<'_, BackendState>,
@@ -45,9 +78,7 @@ async fn backend_request(
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
     // Avoid open proxy behavior; the renderer can only call our own API.
-    if !path.starts_with("/api/") || path.starts_with("/api/storage/")
-        || !path.chars().all(|c| c.is_ascii_alphanumeric() || "_-/".contains(c))
-    {
+    if !allowed_api_path(&path, &method) {
         return Err("invalid API path".to_string());
     }
     if method != "GET" && method != "POST" {
@@ -221,6 +252,10 @@ pub fn run() {
                 .env("ANALYST_BACKEND_PORT", port.to_string())
                 .env("ANALYST_BACKEND_TOKEN", token.clone())
                 .env("ANALYST_DATA_DIR", data_dir.to_string_lossy().to_string());
+            // Linux has no Windows Job object. Give the sidecar and its FFmpeg/OCR
+            // children their own process group for the forced-shutdown fallback.
+            #[cfg(target_os = "linux")]
+            let command = command.set_process_group(true);
             let (mut rx, child) = command.spawn()?;
             let job = match ProcessJob::new(child.pid()) {
                 Ok(job) => job,

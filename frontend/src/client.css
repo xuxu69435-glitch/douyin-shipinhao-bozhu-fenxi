@@ -29,6 +29,37 @@
 .batch-progress>div+div{border-top:1px solid var(--line)}
 .batch-progress span,.creator-overview strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .batch-progress b{color:var(--accent-hover);font-size:13px;white-space:nowrap;font-weight:600}
+.focus-panel:has(.task-progress){margin-top:clamp(0px,2vh,24px);padding-block:clamp(16px,2.6vh,28px)}
+.focus-panel:has(.task-progress) .focus-status{margin-top:18px}
+.focus-panel:has(.task-progress) .stage-track{margin:20px 0 23px}
+.task-progress{border-block:1px solid var(--line);padding-block:8px;color:var(--ink)}
+.progress-header{display:flex;align-items:center;flex-wrap:wrap;gap:5px 14px}
+.progress-header h3{font-size:14px;margin-right:auto}
+.progress-header select{font-size:12px;padding:4px 8px;max-width:min(45%,300px);text-overflow:ellipsis}
+.task-progress>p{font-size:12px;color:var(--muted);margin:7px 0 2px}
+.task-progress>p[role=status]{color:var(--accent-hover)}
+.progress-feed{max-height:clamp(145px,26vh,300px);overflow:auto;overscroll-behavior:contain;margin-top:6px;background:var(--paper);border-radius:7px;padding:6px 13px;scrollbar-gutter:stable}
+.progress-event{display:grid;grid-template-columns:52px 56px minmax(0,1fr);gap:9px;align-items:baseline;padding:4px 0;font-size:14px;line-height:1.65;overflow-wrap:anywhere}
+.progress-event time{color:var(--muted);font:12px var(--mono)}
+.progress-event b,.progress-event small{font-size:12px;color:var(--muted)}
+.progress-event small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.progress-event span{white-space:pre-wrap}
+.progress-event:is(.model,.summary) b{color:var(--accent-hover)}
+.progress-event:is(.asr,.ocr,.embedded) b{color:#3e6849}
+.progress-event:is(.timing,.status){font-size:13px;color:var(--muted)}
+@media(max-height:820px){
+  .work-area:has(.batch-progress){padding-top:12px}
+  .focus-panel:has(.batch-progress){margin-top:0;padding-block:14px}
+  .focus-panel:has(.batch-progress) .focus-subject{padding-bottom:8px}
+  .focus-panel:has(.batch-progress) :is(.focus-status,.actions){margin-top:12px}
+  .focus-panel:has(.batch-progress) .stage-track{margin:12px 0 18px}
+  .batch-progress{margin-bottom:12px}
+  .batch-progress>div{min-height:31px}
+}
+@media(max-width:620px){
+  .progress-event{grid-template-columns:52px minmax(0,1fr);gap:1px 8px}
+  .progress-event>div{grid-column:1/-1}
+}
 .work-header h2{font-size:clamp(20px,2vw,26px);line-height:1.5}
 .file-panel{max-width:100%;font-size:13px}
 .file-panel summary{color:var(--accent-hover);cursor:pointer;list-style-position:inside;text-align:right;padding:7px 10px;background:var(--surface);border:1px solid var(--line);border-radius:7px;width:max-content;margin-left:auto}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiRequest, localDate, connectBackend, isStorageMigrationActive, selectLocalVideo, platformNames, type WorkspacePlatform, type Evidence, type TaskStatus, type TaskView } from './api';
+import { apiRequest, localDate, connectBackend, isStorageMigrationActive, selectLocalVideo, platformNames, type Diagnostics, type WorkspacePlatform, type Evidence, type TaskStatus, type TaskView } from './api';
 import VideoLibrary from './VideoLibrary';
 import ReportPage from './ReportPage';
 import SettingsPage from './SettingsPage';
@@ -7,6 +7,7 @@ import CollectionCheck from './CollectionCheck';
 import DouyinBrowserLogin from './DouyinBrowserLogin';
 import YuanbaoLogin from './YuanbaoLogin';
 import TaskFocus, { canOpen, phaseNames, useSavedSource, type Focus } from './TaskFocus';
+import TaskProgress from './TaskProgress';
 import { StudioIcon } from './StudioIcons';
 
 type View = 'tasks' | 'videos' | 'reports' | 'settings';
@@ -32,9 +33,14 @@ const statusText: Record<TaskStatus, string> = {
 export default function App() {
   const [view, setView] = useState<View>('tasks');
   const [platform, setPlatform] = useState<WorkspacePlatform>('douyin');
+  const [linux, setLinux] = useState(false);
+  const draftStarted = useRef(false);
   const [drafts, setDrafts] = useState<Record<WorkspacePlatform, string>>({douyin:'',wxchannels:'',local:''});
   const input = drafts[platform];
-  const setInput = (value: string) => setDrafts(previous => ({...previous,[platform]:value}));
+  const setInput = (value: string) => {
+    draftStarted.current = true;
+    setDrafts(previous => ({...previous,[platform]:value}));
+  };
   const [force, setForce] = useState(false);
   const [limit, setLimit] = useState<10 | 30>(10);
   const [tasks, setTasks] = useState<TaskView[]>([]);
@@ -66,7 +72,17 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    void connectBackend().then(()=>{if(alive)setReady(true);}).catch(e=>{if(alive)setWarning(String(e));});
+    void connectBackend().then(async () => {
+      if (!alive) return;
+      const info = await apiRequest<Diagnostics>('/api/diagnostics').catch(() => null);
+      if (!alive) return;
+      if (info?.platform === 'linux') {
+        setLinux(true);
+        // Keep any navigation or draft the user started while the backend loaded.
+        if (!generation.current && !draftStarted.current) setPlatform('local');
+      }
+      setReady(true);
+    }).catch(e => { if (alive) setWarning(String(e)); });
     return ()=>{alive=false;};
   }, []);
 
@@ -220,7 +236,7 @@ export default function App() {
         <div className="work-area">
         {warning && <div className="warning" role="alert">{warning}</div>}
         {view === 'tasks' ? <>
-          {focus && current ? <TaskFocus key={current.id} focus={focus} task={current} close={clearFocus} change={change}
+          {focus && current ? <TaskFocus key={current.id + ':' + focus.since} focus={focus} task={current} close={clearFocus} change={change}
             error={openError} open={()=>{setOpenError('');void openResult(current);}}
             retrySource={()=>{setInput(current.source_url);clearFocus();}}/> : <>
           <header className="workspace-heading task-heading"><h1>{platformName}{platform==='local'?'工作台':'内容工作台'}</h1></header>
@@ -231,7 +247,7 @@ export default function App() {
               <label htmlFor="local-caption">标题与发布文案（可选）</label>
               <textarea id="local-caption" value={drafts.local} rows={2} maxLength={2000} disabled={submitting}
                 placeholder="填入作品文案，和原片对照。留空时不会把文件名当成文案。" onChange={e=>setInput(e.target.value)}/>
-              <small>提交后，所选模型会收到分析所需的字幕、抽帧与填写的文案。</small>
+              <small>纯文本模型只接收字幕和语音转写。填写文案需使用支持图片的模型，同时发送抽样画面。</small>
               {forceOption}
               <button className="primary" disabled={!ready || submitting} onClick={() => void submit('local')}>选择本地视频分析<StudioIcon name="arrow"/></button>
             </div> : <>
@@ -254,10 +270,13 @@ export default function App() {
               </div>
             </>}
             {force && <p className="force-note">{platform==='local'?'重新处理视频':'从平台重新获取原片'}，重新整理字幕与画面，历史报告会保留。</p>}
+            {linux && platform !== 'local' && <p className="muted">
+              Linux 暂不支持{platform === 'douyin' ? '使用 Edge 登录抖音' : '元宝登录'}。可查看历史任务、复用已有材料，或从「本地视频」导入原片。
+            </p>}
             {platform!=='local' && <div className="ingest-utility">
               <details className="ingest-options" key={platform}>
-                <summary>平台登录与链接检测</summary>
-                {platform === 'douyin' ? <DouyinBrowserLogin ready={ready}/> : <YuanbaoLogin ready={ready}/>}
+                <summary>{linux ? '链接检测' : '平台登录与链接检测'}</summary>
+                {ready && !linux && (platform === 'douyin' ? <DouyinBrowserLogin ready/> : <YuanbaoLogin ready/>)}
                 <CollectionCheck input={input} ready={ready && !submitting} onAnalyzeCreator={url => { setInput(url); setLimit(10); }}/>
                 <p className="muted">分析时会将原片保存在本机，检测链接时只临时读取。</p>
               </details>
@@ -281,6 +300,7 @@ export default function App() {
                 {canOpen(task) && <button className="text-button row-open" onClick={()=>void openResult(task)}>{task.source_kind==='profile'?'查看博主报告':'查看分析'}<StudioIcon name="arrow"/></button>}
                 {selected === task.id && <div className="task-detail">{platform === 'local' ? <span>{task.source_url}</span> : <a href={task.source_url} target="_blank" rel="noreferrer">{task.source_url}</a>}<p>{task.force_reanalyze?'强制重新分析 · ':''}{phaseNames[task.phase]??'处理任务'} · 成功 {task.success_count}{!!task.reused_count && `（复用 ${task.reused_count}）`} · 失败 {task.failure_count}{task.no_speech_count>0 && ' · 无语音 '+task.no_speech_count}</p>
                   {task.error_message && <p className="reason">{task.error_message}</p>}
+                  <TaskProgress taskId={task.id} active={false} history/>
                   <div className="actions">{['failed','blocked'].includes(task.status) && platform!=='local' && task.source_kind!=='review' && <button onClick={()=>{setInput(task.source_url);workspace.current?.scrollTo(0,0);}}>检查已有材料</button>}{['queued','running','blocked'].includes(task.status) && <button onClick={() => void change(task, 'pause')}>暂停</button>}
                     {['paused', 'blocked', 'failed'].includes(task.status) && <button onClick={() => void change(task, 'resume')}>恢复</button>}
                     {!['cancelled','completed','cancelling'].includes(task.status) && <button onClick={() => void change(task, 'cancel')}>取消</button>}</div>
