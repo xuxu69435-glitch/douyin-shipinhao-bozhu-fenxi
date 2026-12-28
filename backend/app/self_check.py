@@ -33,8 +33,10 @@ def run_self_check():
         root = Path(temporary)
 
         def packages():
-            values = {name: importlib.metadata.version(name) for name in
-                      ("fastapi", "sqlalchemy", "f2", "faster-whisper", "av", "ctranslate2", "onnxruntime")}
+            names = ["fastapi", "sqlalchemy", "faster-whisper", "av", "ctranslate2", "onnxruntime"]
+            if platform.system() == "Windows":
+                names.append("f2")
+            values = {name: importlib.metadata.version(name) for name in names}
             if int(values["av"].split(".")[0]) >= 19:
                 raise RuntimeError("incompatible_pyav")
             return values
@@ -107,7 +109,6 @@ def run_self_check():
             if load_cookie(root / "encrypted") != fixture:
                 raise RuntimeError("credential_roundtrip_failed")
             return {"provider": "windows_dpapi", "synthetic_only": True}
-        check("credential_encryption", encryption)
 
         def bridge():
             from .chatgpt_plan import ChatGPTPlanBridge, bridge_files, private_environment
@@ -117,7 +118,6 @@ def run_self_check():
             if state != {"status": "disconnected", "sharing": False}:
                 raise RuntimeError("unexpected_fresh_account")
             return {"node": process.stdout.decode("ascii").strip(), "fresh_account": "disconnected"}
-        check("bundled_chatgpt_bridge", bridge)
 
         def browser_bridge():
             from .browser_collector import browser_bridge_files
@@ -129,7 +129,19 @@ def run_self_check():
             if not result.get("ok"):
                 raise RuntimeError("browser_bridge_failed")
             return {**result["result"], "browser_launched": False}
-        check("normal_browser_bridge", browser_bridge)
+        if platform.system() == "Windows":
+            check("credential_encryption", encryption)
+            check("bundled_chatgpt_bridge", bridge)
+            check("normal_browser_bridge", browser_bridge)
+        else:
+            def linux_ocr():
+                result = subprocess.run(["tesseract", "--list-langs"], text=True, timeout=10,
+                                        capture_output=True, check=True)
+                if "chi_sim" not in result.stdout.splitlines():
+                    raise RuntimeError("missing_chi_sim")
+                return {"engine": "tesseract", "language": "chi_sim"}
+            check("chinese_screen_ocr", linux_ocr)
+            report["not_applicable"] = ["windows_dpapi", "chatgpt_bridge", "edge_login"]
 
     report["offline_checks_passed"] = all(item["status"] == "passed" for item in report["checks"])
     return report

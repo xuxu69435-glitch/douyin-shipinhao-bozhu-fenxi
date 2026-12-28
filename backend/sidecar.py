@@ -5,6 +5,13 @@ import sys
 
 
 def main():
+    if sys.platform == "linux" and getattr(sys, "frozen", False):
+        # System FFmpeg/Tesseract need the system ABI, not bundled Python libraries.
+        original = os.environ.get("LD_LIBRARY_PATH_ORIG")
+        if original:
+            os.environ["LD_LIBRARY_PATH"] = original
+        else:
+            os.environ.pop("LD_LIBRARY_PATH", None)
     if "--self-check" in sys.argv:
         from app.self_check import self_check_main
         return self_check_main()
