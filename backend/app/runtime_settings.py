@@ -4,11 +4,14 @@ import base64
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
 
 
 class ApiAddressChanged(ValueError):
@@ -20,7 +23,10 @@ class RuntimeSettings(BaseModel):
     OPENAI_BASE_URL: str = Field(default="", max_length=2048)
     OPENAI_MODEL: str = Field(default="", max_length=200)
     OPENAI_API_KEY: SecretStr | None = None
-    model_provider: Literal["api", "chatgpt", "codex"] = "api"
+    model_provider: Literal["api", "chatgpt", "codex", "local"] = "api"
+    LOCAL_BASE_URL: str = Field(default=DEFAULT_LOCAL_BASE_URL, max_length=2048)
+    LOCAL_MODEL: str = Field(default="", max_length=200)
+    LOCAL_VISION: bool = False
     CHATGPT_MODEL: str = Field(default="", max_length=200)
     CODEX_MODEL: str = Field(default="", max_length=200)
     CODEX_REASONING_EFFORT: Literal["provider_default", "minimal", "low", "medium", "high", "xhigh"] = "provider_default"
@@ -32,6 +38,19 @@ class RuntimeSettings(BaseModel):
     wxchannels_api_url: str = Field(default="http://127.0.0.1:2022", max_length=200)
     cookie_file: str = Field(default="", max_length=2048)
     whisper_model: str = Field(default="small", min_length=1, max_length=2048)
+    performance_mode: Literal["auto", "standard", "low_memory"] = "auto"
+
+    @field_validator("LOCAL_BASE_URL")
+    @classmethod
+    def validate_local_url(cls, value: str):
+        value = value.strip().rstrip("/")
+        # Restrict the whole authority, not a prefix. No userinfo, queries or fragments.
+        if (not re.fullmatch(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?(?:/[\w.~-]+)*",
+                             value, flags=re.ASCII | re.IGNORECASE)
+                or urlsplit(value).port == 0
+                or value.endswith(("/models", "/chat/completions"))):
+            raise ValueError("本地模型须填写本机服务的基础地址，如 http://127.0.0.1:11434/v1")
+        return value
 
     @field_validator("wxchannels_api_url")
     @classmethod
@@ -54,7 +73,7 @@ class RuntimeSettings(BaseModel):
             raise ValueError("请填写基础地址（通常以 /v1 结尾），不要包含 /chat/completions")
         return value
 
-    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "CODEX_MODEL", "cookie_file", "whisper_model")
+    @field_validator("OPENAI_MODEL", "CHATGPT_MODEL", "CODEX_MODEL", "LOCAL_MODEL", "cookie_file", "whisper_model")
     @classmethod
     def strip_value(cls, value: str, info):
         value = value.strip()
@@ -68,7 +87,9 @@ class RuntimeSettings(BaseModel):
         return SecretStr(value.get_secret_value().strip()) if value is not None else None
 
     def public_view(self, data_dir: Path):
+        from .resources import low_memory_enabled
         return {**self.model_dump(exclude={"OPENAI_API_KEY"}),
+                "auto_low_memory": low_memory_enabled("auto"),
                 "api_key_configured": bool(self.OPENAI_API_KEY and self.OPENAI_API_KEY.get_secret_value()),
                 "data_dir": str(data_dir), "api_key_encrypted": os.name == "nt"}
 
@@ -101,27 +122,36 @@ def _crypt_key(value: bytes, decrypt=False) -> bytes:
 
 def load_runtime_settings(data_dir: Path, *, include_api_key: bool | None = None) -> RuntimeSettings:
     values = {
-        "OPENAI_BASE_URL": os.getenv("OPENAI_BASE_URL", ""),
-        "OPENAI_MODEL": os.getenv("OPENAI_MODEL", ""),
-        "OPENAI_API_KEY": os.getenv("OPENAI_API_KEY", ""),
         "enable_live": os.getenv("ANALYST_ENABLE_LIVE") == "1",
         "cookie_file": os.getenv("ANALYST_DOUYIN_COOKIE_FILE", ""),
     }
     path = data_dir / "model-settings.json"
+    encrypted = None
     if path.exists():
         saved = json.loads(path.read_text(encoding="utf8"))
         saved.pop("api_key_present", None)
         encrypted = saved.pop("protected_api_key", None)
-        use_key = include_api_key if include_api_key is not None else saved.get("model_provider", "api") == "api"
-        if encrypted is not None and use_key:
-            if os.name != "nt":
-                raise ValueError("此配置中的密钥绑定于 Windows 用户，请重新配置")
-            saved["OPENAI_API_KEY"] = _crypt_key(base64.b64decode(encrypted), decrypt=True).decode("utf8")
         values.update(saved)
-        if not use_key:
-            values["OPENAI_API_KEY"] = None
-    if include_api_key is False:
+    else:
+        values.update(
+            model_provider=os.getenv("ANALYST_MODEL_PROVIDER", "api"),
+            performance_mode=os.getenv("ANALYST_PERFORMANCE_MODE", "auto"),
+            whisper_model=os.getenv("WHISPER_MODEL", "small"),
+        )
+        if values["model_provider"] == "local":
+            values.update(LOCAL_BASE_URL=os.getenv("LOCAL_BASE_URL", DEFAULT_LOCAL_BASE_URL),
+                          LOCAL_MODEL=os.getenv("LOCAL_MODEL", ""), LOCAL_VISION=os.getenv("LOCAL_VISION", "0"))
+        elif values["model_provider"] == "api":
+            values.update(OPENAI_BASE_URL=os.getenv("OPENAI_BASE_URL", ""), OPENAI_MODEL=os.getenv("OPENAI_MODEL", ""))
+            if include_api_key is not False:
+                values["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY", "")
+    use_key = include_api_key if include_api_key is not None else values.get("model_provider", "api") == "api"
+    if not use_key:
         values["OPENAI_API_KEY"] = None
+    elif encrypted is not None:
+        if os.name != "nt":
+            raise ValueError("此配置中的密钥绑定于 Windows 用户，请重新配置")
+        values["OPENAI_API_KEY"] = _crypt_key(base64.b64decode(encrypted), decrypt=True).decode("utf8")
     return RuntimeSettings.model_validate(values)
 
 

@@ -69,6 +69,11 @@ def register_model_routes(api, data_dir, any_running):
 
     @api.post("/settings/models")
     async def api_models(body: RuntimeSettings):
+        if body.model_provider == "local":
+            try:
+                return await read_api_models(body.LOCAL_BASE_URL, None)
+            except CatalogError as exc:
+                raise HTTPException(502, str(exc)) from None
         if not body.OPENAI_BASE_URL:
             raise HTTPException(422, "请先填写 API 基础地址")
         key = body.OPENAI_API_KEY

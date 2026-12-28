@@ -48,7 +48,11 @@ lines.on('line', async line => {
         result = await client.streamResponse({
           model: args.model, instructions: args.instructions,
           input: [{ role: 'user', content: args.content }], signal: AbortSignal.timeout(90_000),
-          onDelta: delta => { length += delta.length; if (length > 32_768) throw new Error('Output character limit exceeded'); },
+          onDelta: delta => {
+            length += delta.length;
+            if (length > 32_768) throw new Error('Output character limit exceeded');
+            send({ type: 'output_delta', value: delta });
+          },
         });
         break;
       }

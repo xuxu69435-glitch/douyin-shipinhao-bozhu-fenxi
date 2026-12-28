@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 import webbrowser
 
 from .media import subprocess_options
+from .live_progress import emit
+from .model_stream import DraftPreview
 from .runtime_settings import _crypt_key
 
 
@@ -64,6 +66,7 @@ class ChatGPTPlanBridge:
         except OSError as exc:
             raise ChatGPTPlanError("bridge_runtime_unavailable") from exc
         messages = queue.Queue()
+        preview = DraftPreview()
 
         def read():
             try:
@@ -96,6 +99,9 @@ class ChatGPTPlanBridge:
                 if message is None:
                     raise ChatGPTPlanError("bridge_interrupted")
                 kind = message.get("type")
+                if kind == "output_delta" and op == "generate" and isinstance(message.get("value"), str):
+                    preview.feed(message["value"])
+                    continue
                 if kind == "result":
                     return message.get("value")
                 if kind == "error":
@@ -162,8 +168,13 @@ class ChatGPTPlanBridge:
 
 
 def make_generator(configuration, data_dir):
-    from .insights import OpenAICompatibleInsightGenerator
+    from .insights import LocalInsightGenerator, OpenAICompatibleInsightGenerator
     from .worker import PrerequisiteMissing
+    if configuration.model_provider == "local":
+        if not configuration.LOCAL_MODEL:
+            raise PrerequisiteMissing("LLM_NOT_CONFIGURED", "请先启动本地模型服务，并在模型与数据设置中选择本地模型")
+        return LocalInsightGenerator(configuration.LOCAL_BASE_URL, configuration.LOCAL_MODEL,
+                                     vision=configuration.LOCAL_VISION)
     if configuration.model_provider == "codex":
         from .codex import CodexInsightGenerator
         if not configuration.CODEX_MODEL:
@@ -213,6 +224,8 @@ class ChatGPTPlanInsightGenerator(OpenAICompatibleInsightGenerator):
         instructions = self.instructions(content)
         for attempt in range(2):
             self._begin_request()
+            if attempt:
+                emit("status", "正在重试本段分析，前一版草稿作废")
             result = await self._send(instructions, content)
             self._usage(result.get("usage"), "input_tokens", "output_tokens")
             try:

@@ -8,6 +8,7 @@ from .insights import anchor_insight, insight_policy
 from .models import ReviewOutput, AnalysisRun, TaskRecord, TaskVideoRecord, VideoAnalysis
 from .pipeline import version_key
 from .worker import PrerequisiteMissing, TaskCancelled, TaskPaused
+from .live_progress import bind_video, emit
 
 
 async def run_review(task_id, control, factory, generator):
@@ -21,6 +22,8 @@ async def run_review(task_id, control, factory, generator):
             raise PrerequisiteMissing("REVIEW_SOURCE_UNAVAILABLE", "找不到该作品的真实历史分析")
         assert_analysis_integrity(session, source)
         video_id, material_version = source.video_id, source.transcript_version
+        bind_video(video_id, "")
+        emit("status", "正在读取已保存的字幕和画面")
         materials = segments_for_version(session, video_id, material_version)
         if not materials:
             raise PrerequisiteMissing("REVIEW_SOURCE_UNAVAILABLE", "该版本没有可用的本机材料")
@@ -34,6 +37,7 @@ async def run_review(task_id, control, factory, generator):
         assoc_id = assoc.id
         if cached is not None:
             assert_analysis_integrity(session, cached)
+            emit("status", "已核对并复用现有复盘")
             session.merge(ReviewOutput(task_id=task_id, analysis_version=version))
             finish(task, assoc, "cached_review")
             return

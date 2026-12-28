@@ -10,7 +10,9 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, status
-from fastapi.responses import FileResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -163,6 +165,16 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
     def health():
         return HealthView()
 
+    @app.exception_handler(RequestValidationError)
+    async def sanitized_settings_error(request, exc):
+        if request.url.path.rstrip("/") in {"/api/settings", "/api/settings/models"}:
+            # Invalid addresses and unexpected fields can contain pasted credentials.
+            local_url = any("LOCAL_BASE_URL" in error["loc"] for error in exc.errors())
+            detail = ("请填写本机服务的基础地址，如 http://127.0.0.1:11434/v1，不能包含密钥或参数。"
+                      if local_url else "配置格式无效，请检查服务地址、模型名称和选项。")
+            return JSONResponse(status_code=422, content={"detail": detail})
+        return await request_validation_exception_handler(request, exc)
+
     @api.get("/settings")
     def get_settings():
         try:
@@ -251,8 +263,11 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
     async def test_model_connection():
         from types import SimpleNamespace
         import httpx
-        from .insights import OpenAICompatibleInsightGenerator, anchor_insight
-        configuration = load_runtime_settings(data_dir)
+        from .insights import anchor_insight
+        try:
+            configuration = load_runtime_settings(data_dir)
+        except (ValueError, OSError):
+            raise HTTPException(409, "本机配置无法读取，请检查应用数据目录或重新配置") from None
         try:
             generator = make_generator(configuration, data_dir)
             segment = SimpleNamespace(video_id="connection-test", transcript_version="connection-test",
@@ -260,14 +275,18 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             draft = await generator.generate([segment])
             anchor_insight(draft, segment.video_id, segment.transcript_version, [segment])
         except httpx.HTTPStatusError as exc:
+            if configuration.model_provider == "local":
+                raise HTTPException(502, f"本地服务返回 HTTP {exc.response.status_code}，请检查模型 ID、接口兼容性和免密访问设置") from None
             raise HTTPException(502, f"模型服务返回 HTTP {exc.response.status_code}，请检查密钥、模型及接口兼容性")
-        except httpx.HTTPError:
+        except (httpx.HTTPError, TimeoutError):
+            if configuration.model_provider == "local":
+                raise HTTPException(502, "无法连接本地模型，请确认服务已启动且端口和基础地址正确") from None
             raise HTTPException(502, "无法连接模型服务，请检查 API 地址和网络")
         except (ChatGPTPlanError, PrerequisiteMissing) as exc:
             raise HTTPException(422, str(exc))
         except (ValueError, KeyError, IndexError, TypeError):
             raise HTTPException(422, "模型配置不完整或响应不符合分析所需的 JSON 及证据格式")
-        return {"ok": True, "model": generator.model, "message": "连接及结构化证据校验通过；尚未测试真实视频分析"}
+        return {"ok": True, "model": generator.model, "message": "示例字幕连接和结构化证据校验通过。尚未测试画面或真实视频。"}
 
     @api.get("/diagnostics")
     def diagnostics():
@@ -281,7 +300,8 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
                 packages[distribution] = importlib.metadata.version(distribution)
             except importlib.metadata.PackageNotFoundError:
                 packages[distribution] = None
-        return {"process_id": os.getpid(), "ffmpeg": bool(shutil.which(media_executable("ffmpeg"))),
+        return {"process_id": os.getpid(), "platform": "windows" if os.name == "nt" else "linux",
+                "ffmpeg": bool(shutil.which(media_executable("ffmpeg"))),
                 "ffprobe": bool(shutil.which(media_executable("ffprobe"))),
                 "packages": packages, "data_dir": str(data_dir), "agent_enabled": False}
 
@@ -438,6 +458,16 @@ def create_app(data_dir: Path, token: str, processor: Processor = missing_collec
             if task is None:
                 raise HTTPException(status_code=404, detail="task not found")
             return task_view(session, task)
+
+    @api.get("/tasks/{task_id}/progress")
+    async def task_progress(task_id: str, after: int = Query(0, ge=0),
+                            wait_ms: int = Query(0, ge=0, le=15_000)):
+        # Release the SQLite connection before a long poll.
+        with factory() as session:
+            if session.get(TaskRecord, task_id) is None:
+                raise HTTPException(status_code=404, detail="task not found")
+        payload = await worker.progress.read(task_id, after, wait_ms)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @api.post("/tasks/{task_id}/{action}", response_model=TaskView)
     def change_task(task_id: str, action: str):

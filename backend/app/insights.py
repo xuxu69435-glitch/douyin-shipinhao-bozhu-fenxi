@@ -9,6 +9,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator, field_validator
 
 from .schemas import EvidenceRef
+from .live_progress import emit
+from .model_stream import chat_completion
 
 SpeakerRole = Literal["creator", "narrator", "guest", "quoted", "unknown"]
 
@@ -421,7 +423,12 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
             for key in GROUNDED_FIELDS:
                 if key not in raw:
                     draft.pop(key, None)
+        emit("summary", draft["summary"])
         return draft
+
+    @property
+    def request_headers(self):
+        return {"Authorization": f"Bearer {self.api_key}"}
 
     def _client(self, timeout):
         return nullcontext() if hasattr(self, "bridge") else httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15))
@@ -434,7 +441,7 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
         stats["unreported_requests"] = stats.get("unreported_requests", 0) + 1
 
     def _usage(self, usage, prompt="prompt_tokens", completion="completion_tokens"):
-        if not usage:
+        if not usage or not isinstance(usage, dict):
             return
         stats = self.last_run
         stats["usage_reported"] = True
@@ -443,7 +450,8 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
             value = usage.get(source, 0)
             if isinstance(value, int) and value >= 0:
                 stats[target] += value
-        cached = (usage.get(prompt + "_details") or {}).get("cached_tokens", 0)
+        details = usage.get(prompt + "_details")
+        cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
         if isinstance(cached, int) and cached >= 0:
             stats["cached_prompt_tokens"] = stats.get("cached_prompt_tokens", 0) + cached
 
@@ -498,9 +506,10 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
         try:
             async with self._client(180) as client:
                 results = []
-                for rows, descriptions in prepared:
+                for index, (rows, descriptions) in enumerate(prepared, 1):
                     if checkpoint:
                         await checkpoint()
+                    emit("status", f"正在分析第 {index}/{len(prepared)} 段 · 对照字幕与画面")
                     content = [{"type": "text", "text": "按时间顺序联合分析下面的真实字幕、文案和画面。"
                         "分别说明信息来自哪里，visual_observations记录可见画面文字、构图、剪辑与有证据的运镜。"
                         "视觉观察只引用图片/帧ID；运镜必须引用连续帧窗口至少3张相邻帧。"
@@ -540,6 +549,7 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
                     if result.get("propagation"):
                         for item in result["propagation"]["mechanisms"]:
                             allowed.update(item["segment_ids"])
+                emit("status", "正在汇总已校验的画面和字幕证据")
                 return await self._request(client, synthesis, allowed)
         finally:
             self._visual_materials = None
@@ -573,7 +583,8 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
         self.last_run["chunks"] = len(chunks)
         async with self._client(90) as client:
             results = []
-            for chunk in chunks:
+            for index, chunk in enumerate(chunks, 1):
+                emit("status", f"正在分析第 {index}/{len(chunks)} 段 · {len(chunk)} 条字幕")
                 results.append(await self._request(client, "字幕逐段数据：\n" + json.dumps(chunk, ensure_ascii=False),
                                                    {segment["segment_id"] for segment in chunk}))
             if len(results) == 1:
@@ -581,30 +592,42 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
             synthesis = json.dumps(results, ensure_ascii=False)
             if len(synthesis) > 48_000:
                 raise ValueError("分段结果超过汇总上下文上限，已停止并保留原始字幕")
+            emit("status", "正在汇总已校验的字幕证据")
             return await self._request(client,
                 "以下是按字幕生成且已校验引用的分段 JSON。请合并同义主题、去重观点，归纳整条视频。"
                 "只使用已有分段结果，保留其字幕段 ID，不新增事实或身份认证。输出同一 JSON 格式：\n" + synthesis,
                 {segment["segment_id"] for segment in payload})
 
     async def _request(self, client, content, allowed_ids):
-        body = {"model": self.model, "messages": [
+        body = {"model": self.model, "stream": True, "stream_options": {"include_usage": True}, "messages": [
             {"role": "system", "content": self.instructions(content)}, {"role": "user", "content": content}],
             "response_format": {"type": "json_object"}, "max_tokens": self.MAX_OUTPUT_TOKENS}
         for attempt in range(2):
             self._begin_request()
+            if attempt:
+                emit("status", "正在重试本段分析，前一版草稿作废")
             try:
-                response = await client.post(self.base_url + "/chat/completions", json=body,
-                                             headers={"Authorization": f"Bearer {self.api_key}"})
-                response.raise_for_status()
-                data = response.json()
-                self._usage(data.get("usage"))
-                choice = data["choices"][0]
-                if choice.get("finish_reason") == "length":
-                    raise ValueError("模型输出达到 token 上限，未保存不完整结果")
-                text = choice["message"]["content"]
-                if not isinstance(text, str):
-                    raise ValueError("模型未返回 JSON 字符串")
+                timeout = 180 if getattr(self, "_visual_materials", None) else 90
+                async with asyncio.timeout(timeout), client.stream(
+                        "POST", self.base_url + "/chat/completions", json=body,
+                        headers=self.request_headers) as response:
+                    if not attempt and response.status_code in {400, 422}:
+                        # Some compatible services reject SSE or stream_options.
+                        error = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            error.extend(chunk[:4096 - len(error)].lower())
+                            if len(error) >= 4096:
+                                break
+                        if b"stream" in error:
+                            body.pop("stream")
+                            body.pop("stream_options")
+                            continue
+                    response.raise_for_status()
+                    text, usage = await chat_completion(response)
+                self._usage(usage)
                 return self.validate_response(text, allowed_ids)
+            except TimeoutError:
+                raise httpx.ReadTimeout("模型分析超时，请检查推理服务或选用更小的模型") from None
             except httpx.HTTPStatusError as exc:
                 if attempt or exc.response.status_code not in {408, 429, 500, 502, 503, 504}:
                     raise
@@ -618,3 +641,25 @@ reuse 给出可复用结构与适用场景，tradeoff 写具体的失效条件�
                     raise
             await asyncio.sleep(0.5)
         raise RuntimeError("模型请求未能完成")
+
+
+class LocalInsightGenerator(OpenAICompatibleInsightGenerator):
+    """Use only the selected loopback server, without cloud credentials or proxy settings."""
+
+    def __init__(self, base_url: str, model: str, *, vision: bool = False):
+        from .runtime_settings import RuntimeSettings
+        self.base_url = RuntimeSettings(LOCAL_BASE_URL=base_url).LOCAL_BASE_URL
+        self.model = model.strip()
+        if not self.model:
+            raise ValueError("请指定本地分析模型 ID")
+        self.supports_visual = vision
+        mode = "vision" if vision else "text"
+        self.cache_identity = f"local-v1|{mode}|{self.base_url}|{self.model}"
+        self.last_run = {}
+
+    @property
+    def request_headers(self):
+        return {}
+
+    def _client(self, timeout):
+        return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15), trust_env=False, follow_redirects=False)

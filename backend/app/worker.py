@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .models import TaskRecord, AnalysisRun
+from .live_progress import TaskProgress
 
 
 class PrerequisiteMissing(Exception):
@@ -51,6 +52,7 @@ class SingleWorker:
     def __init__(self, factory: sessionmaker[Session], processor: Processor = missing_collector):
         self.factory = factory
         self.processor = processor
+        self.progress = TaskProgress()
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.runner: asyncio.Task | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -103,7 +105,8 @@ class SingleWorker:
                     task.phase = "reading_materials" if task.source_kind == "review" else "collector"
                     task.error_code = None
                     task.error_message = None
-                await self.processor(task_id, WorkerControl(self.factory, task_id))
+                with self.progress.run(task_id):
+                    await self.processor(task_id, WorkerControl(self.factory, task_id))
                 with self.factory.begin() as session:
                     task = session.get(TaskRecord, task_id)
                     if task:

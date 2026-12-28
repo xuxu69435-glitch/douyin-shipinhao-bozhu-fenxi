@@ -295,7 +295,7 @@ class CodexClient:
     @staticmethod
     def _headers(tokens):
         return {"Authorization": "Bearer " + tokens["access_token"], "ChatGPT-Account-ID": tokens["account_id"],
-                "User-Agent": "DouyinAnalyst/0.1.26", "originator": "douyin-analyst", "OpenAI-Beta": "responses=experimental"}
+                "User-Agent": "DouyinAnalyst/0.1.27", "originator": "douyin-analyst", "OpenAI-Beta": "responses=experimental"}
 
     @staticmethod
     def _check(response):
@@ -382,6 +382,8 @@ class CodexClient:
             async with asyncio.timeout(request_timeout), httpx.AsyncClient(timeout=httpx.Timeout(request_timeout, connect=15), follow_redirects=False, trust_env=False) as client:
                 async with client.stream("POST", BASE_URL + "/responses", json=body, headers={**self._headers(tokens), "Accept": "text/event-stream"}) as response:
                     self._check(response)
+                    from .model_stream import DraftPreview
+                    preview = DraftPreview()
                     text, record, received = "", [], 0
                     async for line in response.aiter_lines():
                         if self._cancel.is_set():
@@ -411,6 +413,7 @@ class CodexClient:
                                 if not isinstance(delta, str):
                                     raise CodexError("invalid_response")
                                 text += delta
+                                preview.feed(delta)
                             if len(text) > 32_768:
                                 raise CodexError("output_limit")
                             if kind == "response.completed":
